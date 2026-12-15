@@ -352,21 +352,46 @@ function M.show(lines, marks, title, opts)
             footer_pos = opts.footer and 'center' or nil,
         })
     )
-    local resize
+    local observers = {}
     if opts.large then
-        resize = vim.api.nvim_create_autocmd('VimResized', {
+        local cols, rows = vim.o.columns, vim.o.lines
+        local function save_view()
+            return vim.api.nvim_win_call(win, vim.fn.winsaveview)
+        end
+        local remembered = save_view()
+        -- Neovim can shift the floating window's topline as it resizes the
+        -- editor, before VimResized runs. Keep the last view actually drawn
+        -- at the old size, not the already shifted viewport.
+        observers[1] = vim.api.nvim_create_autocmd('WinScrolled', {
+            callback = function(event)
+                if
+                    (event.match == tostring(win) or vim.v.event[tostring(win)])
+                    and vim.o.columns == cols
+                    and vim.o.lines == rows
+                    and vim.api.nvim_win_is_valid(win)
+                then
+                    remembered = save_view()
+                end
+            end,
+        })
+        observers[2] = vim.api.nvim_create_autocmd('VimResized', {
             callback = function()
                 if not vim.api.nvim_win_is_valid(win) then
                     return
                 end
-                local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
+                local current = save_view()
+                local size_changed = cols ~= vim.o.columns or rows ~= vim.o.lines
+                local same_cursor = current.lnum == remembered.lnum and current.col == remembered.col
+                local view = size_changed and same_cursor and remembered or current
                 vim.api.nvim_win_set_config(win, layout())
-                vim.api.nvim_win_call(win, function()
-                    vim.fn.winrestview(view)
-                end)
                 if opts.on_resize then
                     opts.on_resize(buf, win)
                 end
+                vim.api.nvim_win_call(win, function()
+                    vim.fn.winrestview(view)
+                end)
+                cols, rows = vim.o.columns, vim.o.lines
+                remembered = save_view()
             end,
         })
     end
@@ -388,8 +413,8 @@ function M.show(lines, marks, title, opts)
         pattern = tostring(win),
         once = true,
         callback = function()
-            if resize then
-                pcall(vim.api.nvim_del_autocmd, resize)
+            for _, id in ipairs(observers) do
+                pcall(vim.api.nvim_del_autocmd, id)
             end
             vim.schedule(function()
                 if vim.api.nvim_buf_is_valid(buf) then
