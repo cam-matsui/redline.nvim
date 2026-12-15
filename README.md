@@ -48,7 +48,7 @@ A worktree won't contain ignored dependencies from your main checkout. Use your 
 
 ## Review keys
 
-The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in source buffers. Use `<Plug>(Review…)` mappings or `keymaps = { enabled = false }` to customize. With your leader mapped to Space, the two main keys are **Space r d** and **Space r o**.
+The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in source buffers. Bracket shortcuts don't replace existing mappings in review buffers. Set `keymaps = { brackets = false }` to opt out of Redline's bracket shortcuts, or `enabled = false` to provide your own `<Plug>(Review…)` mappings. With your leader mapped to Space, the two main keys are **Space r d** and **Space r o**.
 
 | Key | Action |
 |---|---|
@@ -56,7 +56,11 @@ The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in sou
 | `<leader>ro` | PR, commit, range, or checkout overview |
 | `<leader>rf` | Focus / hide / reopen changed files |
 | `<leader>rb` | Return to the selected review file after exploring |
-| `<leader>rn` / `<leader>rp` | Next / previous matching file |
+| `]c` / `[c` | Next / previous changed section (counts work, e.g. `3]c`) |
+| `]f` / `[f` | Next / previous matching file in a review pane |
+| `<leader>rn` / `<leader>rp` | Alternate file navigation |
+| `<leader>rw` | Open the current PR in your browser (`:Review browse`) |
+| `<leader>r?` | Show active review shortcuts (`:Review help`) |
 | `<leader>r]` / `<leader>r[` | Next / previous comment |
 | `<leader>rt` | Expand / collapse a thread |
 | `<leader>rc` | Comment on a line or visual selection |
@@ -88,7 +92,7 @@ Use `:Review export-patch` to preview saved tracked changes and `:write {path}` 
 
 Reopening a PR or historical target reuses its managed worktree; re-opening the same pinned PR restores its local draft journal. Paths are under `stdpath('data')/redline` and `stdpath('state')/redline`. Redline doesn't automatically remove worktrees. Inspect changes before using Git's ordinary worktree cleanup commands.
 
-The PR overview reads native GitHub stacks, CI checks, and PR metadata. Use `s` to open a stack member, `R` to refresh details, and `gx` to open web details. Some GitHub fields may be unavailable depending on the host and permissions.
+The PR overview opens at a readable size while it loads native GitHub stacks, CI checks, and PR metadata. Use `s` to open a stack member, `R` to refresh details, and `gx` to open a contextual link (or the PR if the row has no link). Some GitHub fields may be unavailable depending on the host and permissions.
 
 ## Agent review workflow
 

@@ -159,9 +159,11 @@ describe('worktree review (integration)', function()
         assert(ok, err)
         eq(3, #s.comments)
         require('redline.ui.overview').open()
+        assert(vim.w.redline_modal, 'overview should be visible before Git returns')
         wait_for(function()
-            return vim.w.redline_modal
-        end, 'local overview')
+            local last = vim.api.nvim_buf_get_lines(0, -2, -1, false)[1]
+            return vim.w.redline_modal and last and last:find('new.txt', 1, true)
+        end, 'local overview details')
         local overview = vim.api.nvim_buf_get_lines(0, 0, -1, false)
         assert(overview[2]:find('0/3 viewed', 1, true) and overview[2]:find('3 comments', 1, true))
         assert(overview[#overview]:find('new.txt', 1, true))

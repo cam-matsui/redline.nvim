@@ -20,6 +20,10 @@ COMMANDS                                                    *redline-commands*
 :Review split                Toggle inline / side-by-side
 :Review back                 Return to the selected changed file
 :Review overview             View metadata for the reviewed target
+:Review browse               Open the current PR in your browser
+:Review help                 Show active review shortcuts
+:Review next-change / prev-change  Jump to the next/previous change
+:Review next-file / prev-file      Jump to the next/previous matching file
 :Review comment              Comment on the current line or command range
 :Review comment-file         Comment on the entire file
 :Review suggest              Compose a suggestion for a visual line range
@@ -45,7 +49,11 @@ MAPPINGS                                                    *redline-mappings*
 <leader>ro      Open overview
 <leader>rf      Files panel
 <leader>rb      Back to selected file
-<leader>rn/rp   Next / previous matching file
+]c / [c         Next / previous changed section (supports counts)
+]f / [f         Next / previous matching file
+<leader>rn/rp   Alternate file navigation
+<leader>rw      Open the PR in your browser
+<leader>r?      Show review shortcuts
 <leader>r]/r[   Next / previous comment
 <leader>rt      Expand / collapse the thread under the cursor
 <leader>rc      Comment (normal or visual)
@@ -63,8 +71,9 @@ MAPPINGS                                                    *redline-mappings*
 
 The file panel supports Enter, h/l, / (path filter), v (viewed), d (drafts),
 u (unresolved), m (CODEOWNERS), a (clear filters), ? (help), and q (hide).
-Existing <Plug>(Review*) targets remain available. Source-buffer defaults do
-not remap ordinary editing keys.
+The bracket shortcuts are scoped to review panes and skip existing mappings.
+Set keymaps.brackets to false to disable them. Native ]c / [c still work in
+split view. Existing <Plug>(Review*) targets remain available.
 
 WORKSPACES                                                *redline-workspaces*
 
@@ -136,7 +145,7 @@ CONFIGURATION                                            *redline-config*
     view = 'inline',
     panel = { position = 'right', width = 38 },
     diff = { style = 'subtle', word_highlight = true },
-    keymaps = { enabled = true },
+    keymaps = { enabled = true, brackets = true },
     auto_refresh = false,
     gh = { cmd = 'gh' },
     export = { destination = 'buffer', preamble = true },

@@ -232,10 +232,10 @@ local function step(delta)
     M.goto_file(visible[(current - 1 + delta) % #visible + 1])
 end
 function M.next_file()
-    step(1)
+    step(vim.v.count1)
 end
 function M.prev_file()
-    step(-1)
+    step(-vim.v.count1)
 end
 
 function M.set_filter_owned(on)

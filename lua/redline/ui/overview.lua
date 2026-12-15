@@ -56,14 +56,6 @@ local function builder()
     return b
 end
 
----Word-wrap markdown `text` to `width`, keeping fenced code blocks verbatim.
----@return string[]
-local function wrap(text, width)
-    return vim.tbl_map(function(wl)
-        return wl.text
-    end, util.wrap_markdown(text, width))
-end
-
 ---@param title string
 ---@param width integer
 local function section(b, title, width)
@@ -211,7 +203,7 @@ local function render(pr, width)
     if body == '' then
         b.line('(no description)', hl.meta)
     else
-        for _, l in ipairs(wrap(body, W)) do
+        for _, l in ipairs(vim.split(body, '\n', { plain = true })) do
             b.line(l)
         end
     end
@@ -272,7 +264,7 @@ local function render(pr, width)
         for i, c in ipairs(comments) do
             local who = c.author and c.author.login or '?'
             b.line(('@%s · %s'):format(who, short_date(c.createdAt)), hl.author)
-            for _, l in ipairs(wrap(vim.trim(c.body or ''), W - 2)) do
+            for _, l in ipairs(vim.split(vim.trim(c.body or ''), '\n', { plain = true })) do
                 b.line('  ' .. l)
             end
             if i < #comments then
@@ -284,40 +276,128 @@ local function render(pr, width)
     return b.lines, b.marks, b.links
 end
 
----Open the overview float for the given PR JSON.
----@param pr table
-function M.show(lines, marks, title)
-    local content_w = math.max(1, math.min(WIDTH, vim.o.columns - 8))
-    local buf = vim.api.nvim_create_buf(false, true)
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-    for _, m in ipairs(marks) do
-        pcall(vim.api.nvim_buf_set_extmark, buf, ns, m[1], m[2], {
-            end_col = m[3] == -1 and nil or m[3],
-            end_row = m[3] == -1 and m[1] + 1 or nil,
-            hl_group = m[4],
-        })
+-- Preserve the visible rows when async details insert sections above them.
+-- Prose is wrapped by the window so resizing does not renumber its rows.
+local function update_buffer(buf, lines, marks, win)
+    local view = win and vim.api.nvim_win_call(win, vim.fn.winsaveview)
+    if view then
+        local function row_key(text)
+            text = text or ''
+            return vim.trim(vim.startswith(text, '── ') and (text:gsub('─', '')) or text)
+        end
+        local function locate(row)
+            local text = row_key(vim.api.nvim_buf_get_lines(buf, row - 1, row, false)[1])
+            if text == '' then
+                return
+            end
+            local found
+            for i, line in ipairs(lines) do
+                if row_key(line) == text and (not found or math.abs(i - row) < math.abs(found - row)) then
+                    found = i
+                end
+            end
+            return found
+        end
+        local cursor, top = locate(view.lnum), locate(view.topline)
+        local shift = cursor and cursor - view.lnum or top and top - view.topline or 0
+        view.lnum = cursor or math.max(1, view.lnum + shift)
+        view.topline = top or math.max(1, view.topline + shift)
     end
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
-    vim.bo[buf].filetype = 'redline-overview'
+    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    for _, m in ipairs(marks) do
+        pcall(vim.hl.range, buf, ns, m[4], { m[1], m[2] }, { m[1], m[3] })
+    end
+    if view then
+        vim.api.nvim_win_call(win, function()
+            vim.fn.winrestview(view)
+        end)
+    end
+end
 
-    local width = math.min(vim.o.columns - 2, content_w + 4)
-    local height = math.max(1, math.min(#lines + 1, vim.o.lines - 4, math.floor(vim.o.lines * 0.85)))
-    local win = vim.api.nvim_open_win(buf, true, {
+local function geometry(large, line_count)
+    local cols, rows = vim.o.columns, vim.o.lines - vim.o.cmdheight
+    local width = math.max(1, math.min(cols - 2, large and math.floor(cols * 0.85) or WIDTH + 4))
+    local height = math.max(1, math.min(rows - 2, math.floor(rows * 0.85), large and rows or line_count + 1))
+    return {
         relative = 'editor',
-        row = math.max(0, math.floor((vim.o.lines - height) / 2 - 1)),
-        col = math.floor((vim.o.columns - width) / 2),
         width = width,
         height = height,
-        style = 'minimal',
-        border = 'rounded',
-        title = title or ' Review overview ',
-        title_pos = 'center',
-    })
-    -- Structured lines are pre-truncated to the content width; only free-form
-    -- lines (merge summary, URL) can exceed it, so wrap keeps them visible
-    -- rather than clipping at the (non-scrolling) window edge.
+        row = math.max(0, math.floor((rows - height - 2) / 2)),
+        col = math.max(0, math.floor((cols - width - 2) / 2)),
+    }
+end
+
+function M.show(lines, marks, title, opts)
+    opts = opts or {}
+    local buf = vim.api.nvim_create_buf(false, true)
+    update_buffer(buf, lines, marks)
+    vim.bo[buf].filetype = 'redline-overview'
+
+    local function layout()
+        local dims = geometry(opts.large, vim.api.nvim_buf_line_count(buf))
+        dims.title = util.truncate(title or ' Review overview ', dims.width)
+        dims.footer = opts.footer and util.truncate(opts.footer, dims.width) or nil
+        return dims
+    end
+    local win = vim.api.nvim_open_win(
+        buf,
+        true,
+        vim.tbl_extend('force', layout(), {
+            style = 'minimal',
+            border = 'rounded',
+            title_pos = 'center',
+            footer_pos = opts.footer and 'center' or nil,
+        })
+    )
+    local observers = {}
+    if opts.large then
+        local cols, rows = vim.o.columns, vim.o.lines
+        local function save_view()
+            return vim.api.nvim_win_call(win, vim.fn.winsaveview)
+        end
+        local remembered = save_view()
+        -- Neovim can shift the floating window's topline as it resizes the
+        -- editor, before VimResized runs. Keep the last view actually drawn
+        -- at the old size, not the already shifted viewport.
+        observers[1] = vim.api.nvim_create_autocmd('WinScrolled', {
+            callback = function(event)
+                if
+                    (event.match == tostring(win) or vim.v.event[tostring(win)])
+                    and vim.o.columns == cols
+                    and vim.o.lines == rows
+                    and vim.api.nvim_win_is_valid(win)
+                then
+                    remembered = save_view()
+                end
+            end,
+        })
+        observers[2] = vim.api.nvim_create_autocmd('VimResized', {
+            callback = function()
+                if not vim.api.nvim_win_is_valid(win) then
+                    return
+                end
+                local current = save_view()
+                local size_changed = cols ~= vim.o.columns or rows ~= vim.o.lines
+                local same_cursor = current.lnum == remembered.lnum and current.col == remembered.col
+                local view = size_changed and same_cursor and remembered or current
+                vim.api.nvim_win_set_config(win, layout())
+                if opts.on_resize then
+                    opts.on_resize(buf, win)
+                end
+                vim.api.nvim_win_call(win, function()
+                    vim.fn.winrestview(view)
+                end)
+                cols, rows = vim.o.columns, vim.o.lines
+                remembered = save_view()
+            end,
+        })
+    end
     vim.wo[win].wrap = true
     vim.wo[win].linebreak = true
+    vim.wo[win].breakindent = true
     vim.wo[win].cursorline = true
     vim.w[win].redline_modal = true
 
@@ -333,6 +413,9 @@ function M.show(lines, marks, title)
         pattern = tostring(win),
         once = true,
         callback = function()
+            for _, id in ipairs(observers) do
+                pcall(vim.api.nvim_del_autocmd, id)
+            end
             vim.schedule(function()
                 if vim.api.nvim_buf_is_valid(buf) then
                     vim.api.nvim_buf_delete(buf, { force = true })
@@ -344,9 +427,8 @@ function M.show(lines, marks, title)
 end
 
 -- Keep paths as data, not text to be parsed out of a rendered row.
-local function local_overview(session, commits)
+local function render_local(session, commits, width)
     local src, b = session.source, builder()
-    local width = math.max(1, math.min(WIDTH, vim.o.columns - 8))
     local added, deleted, viewed = 0, 0, 0
     for _, file in ipairs(session.files) do
         added, deleted = added + file.additions, deleted + file.deletions
@@ -390,9 +472,34 @@ local function local_overview(session, commits)
         )
         b.links[row + 1] = file.path
     end
-    local buf, win = M.show(b.lines, b.marks, ' Review overview ')
+    return b
+end
+
+local function local_overview(session, args)
+    local b, commits, loaded
+    local function update(buf, win)
+        if not loaded then
+            return
+        end
+        b = render_local(session, commits, math.max(1, vim.api.nvim_win_get_width(win) - 3))
+        update_buffer(buf, b.lines, b.marks, win)
+    end
+    local buf, win = M.show({ session.source.title, '', 'Loading commit details…' }, {}, ' Review overview ', {
+        large = true,
+        footer = ' Enter Open file · ? Shortcuts · q Close ',
+        on_resize = update,
+    })
+    require('redline.git').run(args, { cwd = session.root, silent = true }, function(result)
+        if not session.closed and vim.api.nvim_win_is_valid(win) then
+            commits, loaded = result, true
+            update(buf, win)
+        end
+    end)
+    vim.keymap.set('n', '?', function()
+        require('redline.command').help()
+    end, { buffer = buf })
     vim.keymap.set('n', '<CR>', function()
-        local path = b.links[vim.api.nvim_win_get_cursor(win)[1]]
+        local path = b and b.links[vim.api.nvim_win_get_cursor(win)[1]]
         if not path or session.closed then
             return
         end
@@ -414,24 +521,30 @@ function M.open()
     end
     local src, pr = session.source, session.pr
     if not pr then
-        local git = require('redline.git')
         local args = { 'show', '--no-patch', '--format=fuller', '--decorate', src.head_oid or 'HEAD', '--' }
         if src.kind == 'range' then
             local range = src.includes_root and src.head_oid or src.base_oid .. '..' .. src.head_oid
             args = { 'log', '--format=%h  %s%n    %an · %as%n%b', '--decorate', range, '--' }
         end
-        git.run(args, { cwd = session.root, silent = true }, function(result)
-            if require('redline.session').current ~= session or session.closed then
-                return
-            end
-            local_overview(session, result)
-        end)
+        local_overview(session, args)
         return
     end
-    local buf, win = M.show({ 'Loading PR details…' }, {}, ' PR overview ')
+    local update
+    local function loading(message)
+        return { ('#%d  %s'):format(pr.number, pr.title or ''), pr.url, '', message }
+    end
+    local buf, win = M.show(loading('Loading PR details…'), {}, ' PR overview ', {
+        large = true,
+        footer = ' gx Browser/link · s Stack · R Refresh · ? Shortcuts · q Close ',
+        on_resize = function()
+            if update then
+                update()
+            end
+        end,
+    })
     local meta, stack, stack_error
     local generation, links = 0, {}
-    local function update()
+    update = function()
         if session.closed or not vim.api.nvim_win_is_valid(win) or not meta then
             return
         end
@@ -439,17 +552,7 @@ function M.open()
         meta.pinned, meta.pinned_base, meta.sync_status = pr.head_oid, pr.base_oid, session.sync_status
         local lines, marks, targets = render(meta, math.max(1, vim.api.nvim_win_get_width(win) - 3))
         links = targets
-        local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
-        vim.bo[buf].modifiable = true
-        vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
-        vim.bo[buf].modifiable = false
-        vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-        for _, m in ipairs(marks) do
-            pcall(vim.hl.range, buf, ns, m[4], { m[1], m[2] }, { m[1], m[3] })
-        end
-        vim.api.nvim_win_call(win, function()
-            vim.fn.winrestview(view)
-        end)
+        update_buffer(buf, lines, marks, win)
     end
     local function refresh()
         generation = generation + 1
@@ -460,9 +563,7 @@ function M.open()
             end
             if not data then
                 if not meta then
-                    vim.bo[buf].modifiable = true
-                    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'PR details unavailable · R to retry' })
-                    vim.bo[buf].modifiable = false
+                    update_buffer(buf, loading('PR details unavailable · R to retry'), {}, win)
                 end
                 return
             end
@@ -478,6 +579,9 @@ function M.open()
         end)
     end
     vim.keymap.set('n', 'R', refresh, { buffer = buf, desc = 'Refresh PR details' })
+    vim.keymap.set('n', '?', function()
+        require('redline.command').help()
+    end, { buffer = buf, desc = 'Show review shortcuts' })
     vim.keymap.set('n', 's', function()
         if type(stack) ~= 'table' then
             return

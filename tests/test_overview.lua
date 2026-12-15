@@ -91,6 +91,89 @@ describe('overview render', function()
         assert(vim.list_contains(vim.tbl_values(links), pr.statusCheckRollup[1].detailsUrl))
     end)
 
+    it('sizes the PR modal before loading, keeps cursor position and reflows on resize', function()
+        local api = vim.api
+        local sessions, gh, github = require('redline.session'), require('redline.gh'), require('redline.github')
+        local tab = api.nvim_get_current_tabpage()
+        local old, view, stack = sessions.tabs[tab], gh.pr_overview, github.stack
+        local cols, lines = vim.o.columns, vim.o.lines
+        local deliver, details, win, opened
+        local open = vim.ui.open
+        vim.ui.open = function(url)
+            opened = url
+        end
+        gh.pr_overview = function(_, _, cb)
+            deliver = cb
+        end
+        github.stack = function(_, cb)
+            details = cb
+        end
+        sessions.tabs[tab] = { source = {}, pr = vim.tbl_extend('force', PR, { head_oid = 'abcdef1234' }), layout = {} }
+        local ok, err = xpcall(function()
+            vim.o.columns, vim.o.lines = 170, 56
+            overview.open()
+            win = api.nvim_get_current_win()
+            local buf = api.nvim_win_get_buf(win)
+            local initial = api.nvim_win_get_config(win)
+            assert(initial.width > 90 and initial.height > 35, 'PR modal too small while loading')
+            vim.schedule(function()
+                local response = vim.deepcopy(PR)
+                response.body = string.rep('A paragraph that wraps differently as the window gets narrower.\n', 64)
+                response.statusCheckRollup[1].detailsUrl = 'https://example.org/build/7'
+                deliver(response)
+            end)
+            assert(vim.wait(500, function()
+                return api.nvim_buf_line_count(buf) > 10
+            end, 5))
+            eq(initial.height, api.nvim_win_get_height(win))
+            local function find(key)
+                for i, line in ipairs(api.nvim_buf_get_lines(buf, 0, -1, false)) do
+                    if line:find(key, 1, true) then
+                        return i
+                    end
+                end
+                error('missing ' .. key)
+            end
+            api.nvim_win_set_cursor(win, { find('✓ build'), 0 })
+            api.nvim_win_call(win, function()
+                vim.cmd('normal! zt')
+            end)
+            local function near_top()
+                local top = api.nvim_win_call(win, vim.fn.winsaveview).topline
+                assert(math.abs(top - find('✓ build')) <= 2, 'viewport lost its place')
+            end
+            near_top()
+            details({ number = 1, position = 1, size = 1, baseRefName = 'main', entries = {} })
+            eq(find('✓ build'), api.nvim_win_get_cursor(win)[1])
+            near_top()
+            local desc = find('── Description')
+            local wide = #api.nvim_buf_get_lines(buf, desc - 1, desc, false)[1]
+            -- A headless fixture has no attached UI to emit WinScrolled.
+            api.nvim_exec_autocmds('WinScrolled', { pattern = tostring(win) })
+            vim.o.columns, vim.o.lines = 70, 31
+            api.nvim_exec_autocmds('VimResized', {})
+            eq(find('✓ build'), api.nvim_win_get_cursor(win)[1])
+            near_top()
+            assert(#api.nvim_buf_get_lines(buf, desc - 1, desc, false)[1] < wide)
+            api.nvim_feedkeys('gx', 'xt', false)
+            eq('https://example.org/build/7', opened)
+            api.nvim_win_set_cursor(win, { 1, 0 })
+            api.nvim_feedkeys('gx', 'xt', false)
+            eq(PR.url, opened)
+            assert(api.nvim_win_get_width(win) < initial.width and api.nvim_win_get_height(win) < initial.height)
+            local _, small = overview.show({ 'short' }, {}, ' Test ')
+            eq(2, api.nvim_win_get_height(small))
+            api.nvim_win_close(small, false)
+        end, debug.traceback)
+        if win and api.nvim_win_is_valid(win) then
+            api.nvim_win_close(win, false)
+        end
+        vim.o.columns, vim.o.lines = cols, lines
+        sessions.tabs[tab], gh.pr_overview, github.stack = old, view, stack
+        vim.ui.open = open
+        assert(ok, err)
+    end)
+
     it('handles a missing body and empty conversation', function()
         local empty = vim.tbl_extend('force', PR, { body = '', comments = {} })
         local t = table.concat(overview._render(empty), '\n')
