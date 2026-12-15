@@ -17,12 +17,9 @@ local function digest(c, lines)
     return vim.fn.sha256(table.concat(lines, '\n', c.start_line or c.line, c.line))
 end
 
-function M.anchor(s, c)
-    if s.shown and s.shown.entry.path == c.path then
-        local buf = c.side == 'LEFT' and s.layout.left_buf or s.layout.right_buf
-        if buf and vim.api.nvim_buf_is_valid(buf) then
-            c.digest = digest(c, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
-        end
+function M.anchor(c, buf)
+    if c.line and vim.api.nvim_buf_is_valid(buf) then
+        c.digest = digest(c, vim.api.nvim_buf_get_lines(buf, 0, -1, false))
     end
 end
 

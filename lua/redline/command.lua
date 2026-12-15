@@ -96,7 +96,15 @@ local function back()
     if not s then
         return
     end
-    session().goto_file(s.file_index)
+    local p = session().target_pane(s)
+    if p and p.shown then
+        for i, entry in ipairs(s.files) do
+            if entry.path == p.shown.entry.path then
+                return session().goto_file(i, nil, s, { pane = p })
+            end
+        end
+    end
+    vim.notify('redline: no previous review file in this pane')
 end
 local function files()
     local s = need()
@@ -339,7 +347,9 @@ end
 
 function M.help()
     local s = session().current
-    local maps = M.active_shortcuts(s and s.layout.right_win)
+    local p = s and session().target_pane(s)
+    local win = vim.api.nvim_get_current_win()
+    local maps = M.active_shortcuts(session().review_view(s, win) and win or p and p.win)
     local lines = { 'Active review shortcuts', '' }
     for _, spec in ipairs(mapping) do
         local label, sub = spec[1], spec[2]

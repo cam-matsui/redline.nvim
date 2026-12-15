@@ -1,6 +1,34 @@
 -- Public coordinates are one-based closed ranges. Neovim's zero-count
 -- diff starts name the line *before* the insertion point (possibly zero).
 local M = {}
+local api = vim.api
+
+function M.snapshot(shown, buf)
+    local tick, eol = api.nvim_buf_get_changedtick(buf), vim.bo[buf].endofline
+    local state = shown.buffer_state
+    if state and state.buf == buf and state.tick == tick and state.eol == eol then
+        return state
+    end
+    local lines = api.nvim_buf_get_lines(buf, 0, -1, false)
+    if #lines == 1 and lines[1] == '' and not eol then
+        lines = {}
+    end
+    state = { buf = buf, tick = tick, eol = eol, lines = lines }
+    shown.buffer_state = state
+    return state
+end
+
+function M.projection(shown, buf)
+    if not shown.pinned then
+        return {}
+    end
+    local state = M.snapshot(shown, buf)
+    if not state.edits or state.pinned ~= shown.pinned then
+        state.edits = M.hunks(shown.pinned, state.lines)
+        state.pinned = shown.pinned
+    end
+    return state.edits
+end
 
 function M.hunks(a, b)
     local function text(lines)

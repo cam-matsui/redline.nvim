@@ -3,10 +3,10 @@ local M = {}
 local api = vim.api
 local config = require('redline.config')
 local native = require('redline.native')
+local sessions = require('redline.session')
 local coord = require('redline.coordinates')
-local ns = api.nvim_create_namespace('redline.inline')
-local decorated = {}
-local presentations = {}
+local ns = api.nvim_create_namespace('redline.preview')
+local decorations = require('redline.render.marks')
 
 local function valid(win)
     return win and api.nvim_win_is_valid(win)
@@ -24,35 +24,6 @@ local function highlights()
     end
 end
 highlights()
-
--- 0.11 supports window-scoped ephemeral highlights, but not all combinations
--- of ephemeral signs/virtual lines. Shared buffers get compact per-window marks;
--- persistent virtual lines are used only if this is the sole view of the buffer.
-api.nvim_set_decoration_provider(ns, {
-    on_win = function(_, win, buf, top, bottom)
-        local p = presentations[win]
-        if not p or p.buf ~= buf then
-            return false
-        end
-        for _, mark in ipairs(p.marks) do
-            if mark.row >= top and mark.row < bottom then
-                local opts = mark.overlay
-                if opts then
-                    opts.ephemeral = true
-                    api.nvim_buf_set_extmark(buf, ns, mark.row, mark.col or 0, opts)
-                end
-            end
-        end
-        return false
-    end,
-})
-
-local function clear(buf)
-    if buf and decorated[buf] and api.nvim_buf_is_valid(buf) then
-        api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-        decorated[buf] = nil
-    end
-end
 
 local function preview(lines, fallback, file)
     local buf = api.nvim_create_buf(false, true)
@@ -91,9 +62,7 @@ local function diff_off(win)
         return
     end
     vim.w[win].redline_diff = nil
-    if vim.wo[win].diff then
-        set_diff(win, vim.cmd.diffoff)
-    end
+    set_diff(win, vim.cmd.diffoff)
     require('redline.render.diff_style').restore(win)
 end
 
@@ -108,71 +77,132 @@ local function diff_on(win, side)
     require('redline.render.diff_style').apply(win, side)
 end
 
-local function close_left(s)
-    local l = s.layout
-    diff_off(l.left_win)
-    diff_off(l.right_win)
-    if l.left_win then
-        presentations[l.left_win] = nil
+local function release_scratch(s, buf)
+    if not buf or not s.scratch[buf] then
+        return
     end
-    if valid(l.left_win) then
-        pcall(api.nvim_win_close, l.left_win, false)
+    for _, p in pairs(s.panes) do
+        if not p.closed and p.buf == buf then
+            return
+        end
     end
-    if l.left_buf and s.scratch[l.left_buf] and api.nvim_buf_is_valid(l.left_buf) then
-        api.nvim_buf_delete(l.left_buf, { force = true })
-        s.scratch[l.left_buf] = nil
+    if api.nvim_buf_is_valid(buf) then
+        if #vim.fn.win_findbuf(buf) > 0 then
+            return
+        end
+        api.nvim_buf_delete(buf, { force = true })
     end
-    l.left_win, l.left_buf, l.paired = nil, nil, nil
+    s.scratch[buf] = nil
 end
 
-local function pair(s)
-    s.split_blocked = nil
-    local l, f = s.layout, s.shown
-    if not f or not valid(l.right_win) then
+local function close_left(s, keep_window)
+    local l = s.layout
+    local win, buf, owner = l.left_win, l.left_buf, l.pair_pane
+    l.left_win, l.left_buf, l.paired, l.pair_pane = nil, nil, nil, nil
+    diff_off(win)
+    diff_off(owner and owner.win)
+    if win then
+        decorations.clear(win)
+    end
+    if valid(win) and not keep_window and api.nvim_win_get_buf(win) == buf then
+        pcall(api.nvim_win_close, win, false)
+    end
+    release_scratch(s, buf)
+end
+
+local function pair(s, p)
+    p.split_blocked = nil
+    local l, f = s.layout, p.shown
+    if (l.requested_pair and l.requested_pair ~= p) or not f or not valid(p.win) then
         return
     end
-    if (s.mode ~= 'split' and not s.forced_split) or api.nvim_win_get_buf(l.right_win) ~= l.right_buf then
-        close_left(s)
+    if p.mode ~= 'split' and not p.forced_split then
+        if l.pair_pane == p then
+            close_left(s)
+        end
+        if l.requested_pair == p then
+            l.requested_pair = nil
+        end
         return
     end
-    if f.entry.comparison_unverified or f.entry.binary or f.too_large then
-        close_left(s)
+    l.requested_pair = p
+    if not sessions.showing(p) or f.entry.comparison_unverified or f.entry.binary or f.too_large then
+        if l.pair_pane == p then
+            close_left(s)
+        end
         return
     end
     -- Do not join an unrelated native comparison in this tab.
     for _, win in ipairs(api.nvim_tabpage_list_wins(l.tabpage)) do
         if vim.wo[win].diff and not vim.w[win].redline_diff then
             close_left(s)
-            s.split_blocked = 'Split unavailable while another diff is active in this tab'
+            p.split_blocked = 'Split unavailable while another diff is active in this tab'
             return
         end
     end
-    if valid(l.left_win) and l.left_buf and l.paired == f and api.nvim_win_get_buf(l.left_win) == l.left_buf then
+    if
+        valid(l.left_win)
+        and l.left_buf
+        and l.pair_pane == p
+        and l.paired.entry.path == f.entry.path
+        and l.paired.entry.old_path == f.entry.old_path
+        and vim.deep_equal(l.paired.base, f.base)
+        and api.nvim_win_get_buf(l.left_win) == l.left_buf
+    then
+        l.paired = f
         diff_on(l.left_win, 'LEFT')
-        diff_on(l.right_win, 'RIGHT')
+        diff_on(p.win, 'RIGHT')
         return
     end
-    if not valid(l.left_win) then
-        -- Keep the code window itself unchanged so its cursor and undo survive.
-        api.nvim_win_call(l.right_win, function()
-            vim.cmd('leftabove vsplit')
-            l.left_win = api.nvim_get_current_win()
-        end)
-    end
-    diff_off(l.left_win)
     local old = l.left_buf
     local placeholder = not f.base and '[no base file]' or nil
-    l.left_buf = preview(f.base, placeholder, f.entry.old_path or f.entry.path)
-    s.scratch[l.left_buf] = true
-    api.nvim_win_set_buf(l.left_win, l.left_buf)
-    native.associate(s, l.left_win, l.left_buf, f.entry.path, 'LEFT')
-    if old and s.scratch[old] and api.nvim_buf_is_valid(old) then
-        api.nvim_buf_delete(old, { force = true })
-        s.scratch[old] = nil
+    local buf = preview(f.base, placeholder, f.entry.old_path or f.entry.path)
+    s.scratch[buf] = true
+    if not valid(l.left_win) then
+        -- Attach a snapshot without changing focus or showing the live
+        -- buffer in a temporary window. Keep the inline comparison on E36.
+        local ok, win = pcall(api.nvim_open_win, buf, false, { split = 'left', win = p.win })
+        if not ok then
+            release_scratch(s, buf)
+            p.split_blocked = 'Not enough room for a native comparison'
+            return
+        end
+        -- A split can inherit 'diff' (including from the current window
+        -- when the target is not current). This is our new scratch window,
+        -- so normalize it before claiming it as the Original participant.
+        if vim.wo[win].diff then
+            set_diff(win, vim.cmd.diffoff)
+            require('redline.render.diff_style').restore(win, p.win)
+            require('redline.render.diff_style').restore(win, api.nvim_get_current_win())
+        end
+        vim.w[win].redline_diff = nil
+        l.left_win = win
+    else
+        diff_off(l.left_win)
+        api.nvim_win_set_buf(l.left_win, buf)
     end
-    l.paired = f
+    l.left_buf = buf
+    release_scratch(s, old)
+    l.paired, l.pair_pane = f, p
     diff_on(l.left_win, 'LEFT')
-    diff_on(l.right_win, 'RIGHT')
+    diff_on(p.win, 'RIGHT')
+end
+
+local function set_mode(s, p, mode)
+    local l = s.layout
+    local previous = l.requested_pair
+    if mode == 'split' and previous ~= p then
+        if previous then
+            previous.mode, previous.forced_split, previous.split_blocked = 'inline', false, nil
+        end
+        l.requested_pair = p
+        close_left(s)
+    end
+    p.mode, p.forced_split = mode, false
+    if s.active == p then
+        sessions.select_pane(s, p)
+    end
+    pair(s, p)
 end
 
 local function add_virtual(marks, row, text, hl, above)
@@ -206,31 +236,21 @@ local function word_span(old, new)
     end
 end
 
-function M.draw(s)
-    require('redline.navigation').update(s)
-    local l, f = s.layout, s.shown
-    if not f or not valid(l.right_win) then
+local function draw_pane(s, p)
+    if not sessions.showing(p) or not sessions.available(p) then
+        decorations.clear(p.win)
         return
     end
-    local win, buf = l.right_win, l.right_buf
-    if not buf or api.nvim_win_get_buf(win) ~= buf then
-        if buf then
-            clear(buf)
-        end
-        return
-    end
-    clear(buf)
-    local live = api.nvim_buf_get_lines(buf, 0, -1, false)
-    if #live == 1 and live[1] == '' and not vim.bo[buf].endofline then
-        live = {}
-    end
+    local l, f, win, buf = s.layout, p.shown, p.win, p.buf
+    local state = coord.snapshot(f, buf)
+    local live = state.lines
     local author_head = f.pinned or live
     local author_hunks, edits = {}, {}
     local marks = {}
     if not f.entry.binary and not f.too_large and api.nvim_buf_line_count(buf) <= 15000 then
         local base = f.base or {}
-        author_hunks = coord.hunks(base, author_head)
-        edits = f.pinned and coord.hunks(f.pinned, live) or {}
+        author_hunks = state.change_inputs and state.change_inputs.author or coord.hunks(base, author_head)
+        edits = coord.projection(f, buf)
         local function highlight(row, group)
             if row >= 0 and row < #live then
                 marks[#marks + 1] = {
@@ -248,14 +268,14 @@ function M.draw(s)
                 },
             }
         end
-        if s.split_blocked then
+        if p.split_blocked then
             marks[#marks + 1] = {
                 row = 0,
-                overlay = { virt_text = { { '  · ' .. s.split_blocked, 'RedlineMarker' } }, virt_text_pos = 'eol' },
+                overlay = { virt_text = { { '  · ' .. p.split_blocked, 'RedlineMarker' } }, virt_text_pos = 'eol' },
             }
         end
         if
-            not (valid(l.left_win) and l.paired == f and vim.wo[win].diff)
+            not (l.pair_pane == p and valid(l.left_win) and vim.wo[win].diff)
             and not f.entry.reviewer_only
             and not f.entry.comparison_unverified
         then
@@ -297,41 +317,28 @@ function M.draw(s)
             }
         end
     end
-    f.live, f.edits = live, edits
-    f.change_inputs = api.nvim_buf_line_count(buf) <= 15000
-            and {
-                tick = api.nvim_buf_get_changedtick(buf),
-                author = author_hunks,
-                edits = edits,
-            }
-        or nil
-    local thread_ui = require('redline.ui.threads')
-    for _, mark in ipairs(thread_ui.marks(s, 'RIGHT', buf, win)) do
-        marks[#marks + 1] = mark
+    state.change_inputs = api.nvim_buf_line_count(buf) <= 15000 and { author = author_hunks, edits = edits } or nil
+    vim.list_extend(marks, require('redline.ui.threads').marks(s, 'RIGHT', buf, win, f))
+    decorations.draw(win, buf, marks)
+end
+
+function M.draw(s)
+    if s.closed then
+        return
     end
-    presentations[win] = { buf = buf, marks = marks }
-    local exclusive = #vim.fn.win_findbuf(buf) == 1
-    for _, mark in ipairs(marks) do
-        if mark.virtual then
-            if exclusive then
-                api.nvim_buf_set_extmark(buf, ns, mark.row, 0, mark.virtual)
-                decorated[buf] = true
-                mark.overlay = nil
-            elseif mark.fallback then
-                mark.overlay = { virt_text = { { '  ' .. mark.fallback[1], mark.fallback[2] } }, virt_text_pos = 'eol' }
-            end
-        end
+    require('redline.navigation').update(s)
+    for _, p in pairs(s.panes or {}) do
+        draw_pane(s, p)
     end
-    if valid(l.left_win) and l.left_buf then
-        clear(l.left_buf)
-        local old = thread_ui.marks(s, 'LEFT', l.left_buf, l.left_win)
-        presentations[l.left_win] = { buf = l.left_buf, marks = old }
-        for _, mark in ipairs(old) do
-            if mark.virtual then
-                api.nvim_buf_set_extmark(l.left_buf, ns, mark.row, 0, mark.virtual)
-                decorated[l.left_buf] = true
-            end
-        end
+    local l = s.layout
+    if valid(l.left_win) and api.nvim_win_get_buf(l.left_win) == l.left_buf then
+        decorations.draw(
+            l.left_win,
+            l.left_buf,
+            require('redline.ui.threads').marks(s, 'LEFT', l.left_buf, l.left_win, l.paired)
+        )
+    elseif l.left_win then
+        decorations.clear(l.left_win)
     end
 end
 
@@ -339,8 +346,10 @@ function M.open(s)
     vim.cmd.tabnew()
     local win = api.nvim_get_current_win()
     local tab = api.nvim_get_current_tabpage()
-    s.layout = { tabpage = tab, right_win = win, panel_buf = api.nvim_create_buf(false, true) }
-    s.scratch, s.mode, s.positions, s.views = {}, config.get().view, {}, {}
+    s.layout = { tabpage = tab, panel_buf = api.nvim_create_buf(false, true) }
+    s.scratch = {}
+    local p = sessions.add_pane(s, win)
+    sessions.select_pane(s, p)
     s.group = api.nvim_create_augroup('redline.session.' .. tab, { clear = true })
     if s.root then
         api.nvim_cmd({ cmd = 'tcd', args = { s.root } }, {})
@@ -361,125 +370,275 @@ function M.open(s)
             end)
         )
     end
+    local l = s.layout
     local leaving
+    local affected, scheduled = {}, false
+    local detached = {}
+
+    local function restore_membership(w)
+        local state = detached[w]
+        detached[w] = nil
+        if not state or not valid(w) or not vim.w[w].redline_diff then
+            return
+        end
+        if api.nvim_win_get_buf(w) ~= state.buf then
+            diff_off(w)
+            return
+        end
+        set_diff(w, function()
+            vim.wo.diff = true
+        end)
+        for win, v in pairs(state.views) do
+            if valid(win) and vim.w[win].redline_diff and api.nvim_win_get_buf(win) == v.buf then
+                api.nvim_win_call(win, function()
+                    vim.fn.winrestview(v.view)
+                end)
+            end
+        end
+    end
+
+    local function choose(pane)
+        if sessions.available(pane) and s.active ~= pane then
+            sessions.select_pane(s, pane)
+            require('redline.ui.panel').render(s)
+        end
+    end
+    local function recover(w)
+        if not valid(w) or api.nvim_win_get_tabpage(w) ~= tab then
+            return
+        end
+        local buf = api.nvim_win_get_buf(w)
+        if w == l.left_win and buf ~= l.left_buf then
+            -- An explicit :edit in Original keeps the user's new file/window.
+            local owner = l.pair_pane
+            close_left(s, true)
+            owner.mode, owner.forced_split = 'inline', false
+            l.requested_pair = nil
+            if s.active == owner then
+                sessions.select_pane(s, owner)
+            end
+            sessions.add_pane(s, w)
+        end
+        local pane = s.panes[w]
+        if not pane or pane.switching or not sessions.available(pane) then
+            return
+        end
+        if sessions.showing(pane) then
+            if w == api.nvim_get_current_win() then
+                choose(pane)
+            end
+            if pane.mode == 'split' or pane.forced_split then
+                pair(s, pane)
+            end
+            return
+        end
+        if l.pair_pane == pane then
+            close_left(s)
+        end
+        local path = native.relative(s.root, api.nvim_buf_get_name(buf))
+        if path and pane.loading ~= path then
+            for i, file in ipairs(s.files) do
+                if file.path == path then
+                    sessions.goto_file(i, function()
+                        if w == api.nvim_get_current_win() then
+                            choose(pane)
+                        end
+                    end, s, { pane = pane, focus = false, reuse = buf })
+                    break
+                end
+            end
+        end
+    end
+    local function update(changed)
+        if changed then
+            affected[changed] = true
+        end
+        if scheduled then
+            return
+        end
+        scheduled = true
+        vim.schedule(function()
+            scheduled = false
+            if s.closed then
+                return
+            end
+            local windows = affected
+            affected = {}
+            for w in pairs(windows) do
+                restore_membership(w)
+                recover(w)
+            end
+            M.draw(s)
+        end)
+    end
+
     local function observe(event)
         if s.closed then
             return
         end
-        if event.event == 'TextChanged' or event.event == 'TextChangedI' then
-            if event.buf == s.layout.right_buf then
-                queue_draw()
-            end
+        local name = event.event
+        local w = api.nvim_get_current_win()
+        local in_tab = api.nvim_get_current_tabpage() == tab
+        if name == 'WinLeave' then
+            restore_membership(w)
+            leaving = in_tab and w or nil
             return
-        end
-        local current_win = api.nvim_get_current_win()
-        local is_review = api.nvim_get_current_tabpage() == tab
-        local selecting = s.switching
-        if event.event == 'WinLeave' then
-            leaving = is_review and current_win or nil
-            return
-        end
-        if event.event == 'WinNew' then
-            -- :split copies window-local options, including 'diff' and
-            -- winhighlight. Do not enroll the duplicated source window.
+        elseif name == 'WinNew' then
             if
-                valid(leaving)
-                and vim.w[leaving].redline_diff
-                and api.nvim_win_get_config(current_win).relative == ''
-                and api.nvim_win_get_buf(current_win) == api.nvim_win_get_buf(leaving)
+                not valid(leaving)
+                or w == leaving
+                or api.nvim_win_get_config(w).relative ~= ''
+                or api.nvim_win_get_buf(w) ~= api.nvim_win_get_buf(leaving)
             then
-                if vim.wo[current_win].diff then
-                    set_diff(current_win, vim.cmd.diffoff)
-                end
-                require('redline.render.diff_style').restore(current_win, leaving)
-            end
-            return
-        end
-        if
-            is_review
-            and not selecting
-            and event.event == 'BufLeave'
-            and current_win == s.layout.right_win
-            and event.buf == s.layout.right_buf
-            and s.shown
-        then
-            s.positions[s.shown.entry.path] = vim.fn.winsaveview()
-        end
-        -- Before :edit, :buffer or an LSP jump changes the source buffer.
-        -- A normal focus change also fires BufLeave; pair again if the
-        -- same two buffers are still visible on the next tick.
-        if event.event == 'BufLeave' and is_review then
-            diff_off(current_win)
-        end
-        if event.event == 'BufWritePost' then
-            require('redline.save').observe(s, event.buf, event.file)
-        end
-        vim.schedule(function()
-            if s.closed then
                 return
             end
-            if event.event == 'WinClosed' then
-                require('redline.render.diff_style').restore(tonumber(event.match))
-            end
-            if event.event == 'FocusGained' and is_review and config.get().auto_refresh then
-                require('redline.session').refresh(s)
-            end
-            if
-                is_review
-                and valid(current_win)
-                and s.shown
-                and not s.switching
-                and (event.event == 'BufLeave' or event.event == 'BufEnter')
-            then
-                local l = s.layout
-                if valid(l.left_win) and api.nvim_win_get_buf(l.left_win) ~= l.left_buf then
-                    -- Preserve a user-opened file in the old preview window.
-                    diff_off(l.right_win)
-                    if l.left_buf and s.scratch[l.left_buf] then
-                        clear(l.left_buf)
-                        api.nvim_buf_delete(l.left_buf, { force = true })
-                        s.scratch[l.left_buf] = nil
-                    end
-                    presentations[l.left_win] = nil
-                    l.left_win, l.left_buf, l.paired = nil, nil, nil
-                    s.mode, s.forced_split = 'inline', false
+            -- Ordinary splits (including :tab split) must not inherit the
+            -- parent's native diff membership or directional colors.
+            local parent_diff = vim.w[leaving].redline_diff
+            if parent_diff then
+                vim.w[w].redline_diff = nil
+                if vim.wo[w].diff then
+                    set_diff(w, vim.cmd.diffoff)
                 end
-                local showing = valid(l.right_win) and api.nvim_win_get_buf(l.right_win) == l.right_buf
-                if not showing and valid(s.layout.left_win) then
+                require('redline.render.diff_style').restore(w, leaving)
+            end
+            local from = sessions.pane(s, leaving)
+            if in_tab and not s.creating_panel and sessions.available(from) then
+                local child = sessions.add_pane(s, w, from)
+                child.attaching = true -- :split {file} has not changed buffers yet.
+                local original = l.left_buf == api.nvim_win_get_buf(w) and l.left_buf or nil
+                vim.schedule(function()
+                    if s.closed or child.closed or not valid(w) then
+                        return
+                    end
+                    child.attaching = nil
+                    if original and api.nvim_win_get_buf(w) == original and api.nvim_buf_is_loaded(child.buf) then
+                        local cursor = api.nvim_win_get_cursor(w)
+                        api.nvim_win_set_buf(w, child.buf)
+                        cursor[1] = math.min(cursor[1], api.nvim_buf_line_count(child.buf))
+                        pcall(api.nvim_win_set_cursor, w, cursor)
+                    end
+                    update(w)
+                end)
+            end
+        elseif name == 'WinEnter' then
+            leaving = nil
+            local pane = sessions.review_view(s, w)
+            if pane and not pane.attaching then
+                choose(pane)
+            end
+        elseif name == 'TextChanged' or name == 'TextChangedI' then
+            for _, pane in pairs(s.panes) do
+                if pane.buf == event.buf then
+                    queue_draw()
+                    break
+                end
+            end
+            return
+        elseif name == 'BufWritePost' then
+            require('redline.save').observe(s, event.buf, event.file)
+            return
+        elseif name == 'ColorScheme' then
+            highlights()
+            require('redline.render.diff_style').refresh()
+            sessions.redraw(s)
+            return
+        elseif name == 'WinClosed' then
+            local closed = tonumber(event.match)
+            local pane = s.panes[closed]
+            detached[closed] = nil
+            local original = l.left_win == closed
+            local owner = original and l.pair_pane or nil
+            if pane then
+                pane.closed = true
+            elseif original then
+                owner.mode, owner.forced_split = 'inline', false
+                l.requested_pair = nil
+            end
+            if pane or original then
+                diff_off(closed)
+            end
+            vim.schedule(function()
+                if s.closed then
+                    return
+                end
+                decorations.clear(closed)
+                require('redline.render.diff_style').restore(closed)
+                if pane then
+                    s.panes[closed] = nil
+                    if l.requested_pair == pane then
+                        l.requested_pair = nil
+                    end
+                    if l.pair_pane == pane then
+                        close_left(s)
+                    end
+                    release_scratch(s, pane.buf)
+                    if s.active == pane then
+                        sessions.select_pane(s, sessions.target_pane(s))
+                    end
+                elseif original and l.left_win == closed then
                     close_left(s)
-                    require('redline.navigation').update(s)
-                end
-                if
-                    not showing
-                    and current_win == l.right_win
-                    and event.event == 'BufEnter'
-                    and not selecting
-                    and api.nvim_win_get_buf(current_win) == event.buf
-                then
-                    local path = native.relative(s.root, api.nvim_buf_get_name(event.buf))
-                    for i, file in ipairs(s.files) do
-                        if file.path == path then
-                            require('redline.session').goto_file(i, nil, s, false, event.buf)
-                            break
-                        end
+                    if s.active == owner then
+                        sessions.select_pane(s, owner)
                     end
-                elseif showing and (s.mode == 'split' or s.forced_split) then
-                    pair(s)
                 end
+                local request = l.requested_pair
+                if not l.pair_pane and sessions.showing(request) then
+                    pair(s, request)
+                end
+                sessions.redraw(s)
+            end)
+            return
+        end
+        if not in_tab then
+            return
+        end
+        if name == 'BufLeave' then
+            local pane = s.panes[w]
+            if sessions.showing(pane) and not pane.switching then
+                pane.positions[pane.shown.entry.path] = vim.fn.winsaveview()
             end
-            if event.event == 'BufWinEnter' and s.layout.right_buf == event.buf then
-                M.draw(s)
-            elseif event.event == 'ColorScheme' then
-                highlights()
-                require('redline.render.diff_style').refresh()
-                require('redline.session').redraw(s)
-            elseif
-                is_review
-                and (event.buf == s.layout.right_buf or event.event == 'WinClosed' or event.event == 'VimResized')
-            then
-                M.draw(s)
+            if vim.w[w].redline_diff and vim.wo[w].diff then
+                -- BufLeave precedes both a replacement and a focus change.
+                -- Detach before the old buffer becomes hidden, without
+                -- resetting the local native diff options for focus changes.
+                local state = { buf = event.buf, views = {} }
+                local owner = l.pair_pane
+                for _, win in ipairs({ l.left_win or -1, owner and owner.win or -1 }) do
+                    if valid(win) then
+                        state.views[win] = {
+                            buf = api.nvim_win_get_buf(win),
+                            view = api.nvim_win_call(win, vim.fn.winsaveview),
+                        }
+                    end
+                end
+                detached[w] = state
+                set_diff(w, function()
+                    vim.wo.diff = false
+                end)
             end
-        end)
+        elseif name == 'BufEnter' then
+            local pane = s.panes[w]
+            if pane and not pane.switching and pane.loading and pane.request_buf ~= event.buf then
+                pane.generation = pane.generation + 1
+                pane.loading = nil
+            end
+            if detached[w] and detached[w].buf ~= event.buf then
+                restore_membership(w)
+            end
+        end
+        if name == 'FocusGained' and config.get().auto_refresh then
+            vim.schedule(function()
+                if not s.closed then
+                    sessions.refresh(s)
+                end
+            end)
+        end
+        if name == 'BufLeave' or name == 'BufEnter' or name == 'BufWinEnter' or name == 'WinEnter' then
+            update(w)
+        elseif name == 'VimResized' or name == 'WinResized' or name == 'TabEnter' then
+            update()
+        end
     end
     api.nvim_create_autocmd({
         'BufEnter',
@@ -487,18 +646,17 @@ function M.open(s)
         'BufWinEnter',
         'WinNew',
         'WinLeave',
+        'WinEnter',
         'WinClosed',
         'TextChanged',
         'TextChangedI',
         'BufWritePost',
-        'FileChangedShellPost',
         'FocusGained',
         'VimResized',
+        'WinResized',
         'ColorScheme',
-    }, {
-        group = s.group,
-        callback = observe,
-    })
+        'TabEnter',
+    }, { group = s.group, callback = observe })
     api.nvim_create_autocmd('OptionSet', {
         group = s.group,
         pattern = 'diff',
@@ -507,15 +665,30 @@ function M.open(s)
             if s.closed or changing_diff[win] or api.nvim_get_current_tabpage() ~= tab then
                 return
             end
+            local owner = l.pair_pane
             local manual_off = vim.w[win].redline_diff and not vim.wo[win].diff
             vim.schedule(function()
-                if s.closed or s.switching or not (s.mode == 'split' or s.forced_split) then
+                if s.closed then
                     return
                 end
-                if manual_off then
-                    s.mode, s.forced_split = 'inline', false
+                if owner and l.pair_pane == owner and not owner.switching then
+                    if manual_off then
+                        owner.mode, owner.forced_split = 'inline', false
+                        if s.active == owner then
+                            sessions.select_pane(s, owner)
+                        end
+                    end
+                    pair(s, owner)
+                elseif not l.pair_pane then
+                    local target = l.requested_pair or s.active
+                    if
+                        sessions.showing(target)
+                        and not target.switching
+                        and (target.mode == 'split' or target.forced_split)
+                    then
+                        pair(s, target)
+                    end
                 end
-                pair(s)
                 M.draw(s)
             end)
         end,
@@ -543,11 +716,13 @@ function M.panel(s, ensure)
         end
         return
     end
-    if not valid(l.right_win) then
+    local target = sessions.target_pane(s)
+    if not target then
         return
     end
     require('redline.ui.panel_footer').close(s)
-    api.nvim_win_call(l.right_win, function()
+    s.creating_panel = true
+    api.nvim_win_call(target.win, function()
         local p = config.get().panel
         local width = math.max(12, math.min(p.width, math.floor(vim.o.columns / 3)))
         if vim.o.columns < 76 then
@@ -567,6 +742,7 @@ function M.panel(s, ensure)
             vim.wo[l.panel_win].winfixwidth = true
         end
     end)
+    s.creating_panel = nil
     require('redline.ui.panel').setup(s)
     require('redline.ui.panel').render(s)
     if not ensure then
@@ -574,33 +750,49 @@ function M.panel(s, ensure)
     end
 end
 
-function M.show_file(s, entry, base, head, pinned, focus, reuse)
+function M.ensure_pane(s)
     local l = s.layout
-    if not valid(l.right_win) and api.nvim_get_current_tabpage() == l.tabpage then
-        if api.nvim_get_current_win() == l.panel_win then
-            local anchor = l.panel_win
-            api.nvim_win_call(anchor, function()
-                vim.cmd('leftabove vsplit')
-                l.right_win = api.nvim_get_current_win()
-            end)
-        else
-            l.right_win = api.nvim_get_current_win()
-        end
-    end
-    if not valid(l.right_win) or api.nvim_win_get_tabpage(l.right_win) ~= l.tabpage then
+    if api.nvim_get_current_tabpage() ~= l.tabpage then
         return
     end
-    if s.shown and api.nvim_win_get_buf(l.right_win) == l.right_buf and s.shown.entry.path ~= entry.path then
-        local name = s.shown.entry.path
-        s.positions[name] = api.nvim_win_call(l.right_win, vim.fn.winsaveview)
+    local win = api.nvim_get_current_win()
+    if win == l.panel_win or api.nvim_win_get_config(win).relative ~= '' then
+        if not valid(l.panel_win) or api.nvim_win_get_config(l.panel_win).relative ~= '' then
+            return
+        end
+        api.nvim_win_call(l.panel_win, function()
+            vim.cmd('leftabove vsplit')
+            win = api.nvim_get_current_win()
+        end)
     end
-    local old = l.right_buf
-    clear(old)
-    s.switching = true
+    if vim.wo[win].diff then
+        return
+    end
+    local p = sessions.add_pane(s, win)
+    sessions.select_pane(s, p)
+    return p
+end
+
+function M.show_file(s, p, entry, base, head, pinned, opts)
+    local l, win, old = s.layout, p.win, p.buf
+    local same = p.shown and p.shown.entry.path == entry.path
+    local focus, reuse = opts.focus, opts.reuse
+    if not valid(win) or api.nvim_win_get_tabpage(win) ~= l.tabpage then
+        return
+    end
+    if sessions.showing(p) and not same then
+        p.positions[p.shown.entry.path] = api.nvim_win_call(win, vim.fn.winsaveview)
+    end
+    decorations.clear(win)
+    p.switching = true
     -- Detach before replacing either buffer; hidden diff participants are
     -- otherwise retained by Neovim and corrupt the next comparison.
-    diff_off(l.right_win)
-    diff_off(l.left_win)
+    if not reuse or not same then
+        diff_off(win)
+        if l.pair_pane == p then
+            diff_off(l.left_win)
+        end
+    end
     local abs = native.path(s.root, entry.path)
     local stat = abs and vim.uv.fs_stat(abs)
     local previous = abs and vim.fn.bufnr(abs) or -1
@@ -608,7 +800,7 @@ function M.show_file(s, entry, base, head, pinned, focus, reuse)
     local buf = reuse
     local too_large = stat and stat.size > 4 * 1024 * 1024
     if not buf and not entry.binary and not too_large and (known or (stat and stat.type == 'file')) then
-        buf = native.open(l.right_win, s.root, entry.path)
+        buf = old == previous and api.nvim_win_get_buf(win) == old and old or native.open(win, s.root, entry.path)
     end
     if not buf then
         buf = preview(
@@ -619,47 +811,54 @@ function M.show_file(s, entry, base, head, pinned, focus, reuse)
             entry.path
         )
         s.scratch[buf] = true
-        api.nvim_win_set_buf(l.right_win, buf)
+        api.nvim_win_set_buf(win, buf)
     end
-    l.right_buf = buf
-    native.associate(s, l.right_win, buf, entry.path, 'RIGHT')
+    p.buf, p.index = buf, opts.index
     -- nil means absent for pinned comparisons; an empty postimage is still a snapshot.
-    s.shown =
+    p.shown =
         { entry = entry, base = base, pinned = s.source.head_oid and (pinned or {}) or nil, too_large = too_large }
-    if old and old ~= buf and s.scratch[old] and api.nvim_buf_is_valid(old) then
-        api.nvim_buf_delete(old, { force = true })
-        s.scratch[old] = nil
+    if old ~= buf then
+        release_scratch(s, old)
     end
-    s.forced_split = not head and not known and (base ~= nil or entry.status == 'D') and not stat
-    pair(s)
-    M.draw(s)
-    local saved = s.positions[entry.path]
+    if not (same and reuse) then
+        p.forced_split = not head and not known and (base ~= nil or entry.status == 'D') and not stat
+    end
+    if focus or s.active == p then
+        sessions.select_pane(s, p)
+    end
+    if opts.mode then
+        set_mode(s, p, opts.mode)
+    else
+        pair(s, p)
+    end
+    local saved = p.positions[entry.path]
     if old ~= buf and not reuse then
         if saved then
-            api.nvim_win_call(l.right_win, function()
+            api.nvim_win_call(win, function()
                 vim.fn.winrestview(saved)
             end)
         elseif not known then
-            local change = coord.hunks(base or {}, s.shown.live or {})[1]
+            local change = coord.hunks(base or {}, coord.snapshot(p.shown, buf).lines)[1]
             if change then
-                pcall(api.nvim_win_set_cursor, l.right_win, { math.max(1, change[3]), 0 })
+                pcall(api.nvim_win_set_cursor, win, { math.max(1, change[3]), 0 })
             end
         end
     end
     if focus and api.nvim_get_current_tabpage() == l.tabpage then
-        api.nvim_set_current_win(l.right_win)
+        api.nvim_set_current_win(win)
     end
-    s.switching = false
+    p.switching = false
 end
 
 function M.toggle(s)
-    if s.forced_split then
-        s.forced_split = false
-        s.mode = 'inline'
-    else
-        s.mode = s.mode == 'split' and 'inline' or 'split'
+    local p = sessions.target_pane(s)
+    if not sessions.showing(p) then
+        return vim.notify('redline: place the cursor in a reviewed file')
     end
-    pair(s)
+    sessions.select_pane(s, p)
+    -- There is one native diff group per tab. The previous pair's live
+    -- window returns to inline; it does not join the new comparison.
+    set_mode(s, p, (p.mode == 'split' or p.forced_split) and 'inline' or 'split')
     M.draw(s)
     require('redline.ui.panel_footer').render(s)
 end
@@ -676,12 +875,13 @@ function M.close(s, tab_gone)
         s.draw_timer:close()
         s.draw_timer = nil
     end
-    clear(l.right_buf)
-    presentations[l.right_win or 0] = nil
-    for _, win in ipairs({ l.left_win or -1, l.panel_win or -1, l.right_win or -1 }) do
-        if valid(win) then
-            diff_off(win)
-        end
+    if l.left_win then
+        decorations.clear(l.left_win)
+        diff_off(l.left_win)
+    end
+    for win in pairs(s.panes or {}) do
+        decorations.clear(win)
+        diff_off(win)
     end
     if not tab_gone and l.tabpage and api.nvim_tabpage_is_valid(l.tabpage) then
         -- Keep normal buffers, including modified/hidden ones. Never force-wipe
@@ -700,15 +900,14 @@ function M.close(s, tab_gone)
         api.nvim_buf_delete(l.panel_buf, { force = true })
     end
     for buf in pairs(s.scratch or {}) do
-        clear(buf)
         if api.nvim_buf_is_valid(buf) then
-            api.nvim_buf_delete(buf, { force = true })
+            if #vim.fn.win_findbuf(buf) == 0 then
+                api.nvim_buf_delete(buf, { force = true })
+            else
+                vim.bo[buf].bufhidden = 'wipe'
+            end
         end
     end
-end
-
-function M.target_buf(s, side)
-    return side == 'LEFT' and s.layout.left_buf or s.layout.right_buf
 end
 
 return M

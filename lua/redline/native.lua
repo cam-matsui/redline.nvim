@@ -87,9 +87,4 @@ function M.open(win, root, path)
     return result
 end
 
-function M.associate(session, win, buf, path, side)
-    session.views = session.views or {}
-    session.views[win] = { buf = buf, path = path, side = side }
-end
-
 return M
