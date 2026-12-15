@@ -76,6 +76,36 @@ describe('split comparison lifecycle', function()
         end)
     end)
 
+    it('places unprefixed deletions at the code column in inline mode', function()
+        fixture(function(s)
+            local renderer = require('redline.render.split')
+            local buf = s.layout.right_buf
+            local before = { 'plain old', '    old', '\told' }
+            local after = { 'plain new', '    new', '\tnew' }
+            s.shown.base = vim.deepcopy(before)
+            api.nvim_buf_set_lines(buf, 0, -1, false, after)
+            local tick = api.nvim_buf_get_changedtick(buf)
+            renderer.toggle(s)
+            local function virtual()
+                return vim.tbl_filter(function(m)
+                    return m[4].virt_lines ~= nil
+                end, api.nvim_buf_get_extmarks(buf, -1, 0, -1, { details = true }))
+            end
+            local marks = virtual()
+            eq(1, #marks)
+            local mark = marks[1][4]
+            eq(true, mark.virt_lines_above)
+            eq('scroll', mark.virt_lines_overflow)
+            for i, line in ipairs(before) do
+                eq(line, mark.virt_lines[i][1][1])
+            end
+            eq(after, api.nvim_buf_get_lines(buf, 0, -1, false))
+            eq(tick, api.nvim_buf_get_changedtick(buf))
+            renderer.toggle(s)
+            eq({}, virtual())
+        end)
+    end)
+
     it('does not carry diff mode into a normal extra split', function()
         fixture(function(s)
             vim.cmd.split(s.root .. '/helper.lua')

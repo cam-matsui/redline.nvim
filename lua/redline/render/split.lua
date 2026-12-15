@@ -177,10 +177,15 @@ end
 
 local function add_virtual(marks, row, text, hl, above)
     local lines = vim.tbl_map(function(line)
-        return { { line, hl } }
+        -- Virtual lines already start after the number/sign columns, just
+        -- like source text. A prefix here shifts indentation and tab stops.
+        return { { line == '' and ' ' or line, hl } }
     end, text)
-    marks[#marks + 1] =
-        { row = row, virtual = { virt_lines = lines, virt_lines_above = above }, fallback = { text[1], hl } }
+    marks[#marks + 1] = {
+        row = row,
+        virtual = { virt_lines = lines, virt_lines_above = above, virt_lines_overflow = 'scroll' },
+        fallback = { '− ' .. text[1], hl },
+    }
 end
 
 local function word_span(old, new)
@@ -274,10 +279,10 @@ function M.draw(s)
                     local at = math.max(0, math.min(before, #live - 1))
                     local removed = {}
                     if h[2] > 8 then
-                        removed[1] = ('− %d lines removed · <leader>rd to compare'):format(h[2])
+                        removed[1] = ('%d lines removed · <leader>rd to compare'):format(h[2])
                     else
                         for j = h[1], h[1] + h[2] - 1 do
-                            removed[#removed + 1] = '− ' .. base[j]
+                            removed[#removed + 1] = base[j]
                         end
                     end
                     add_virtual(marks, at, removed, 'RedlineDelete', before < #live)
