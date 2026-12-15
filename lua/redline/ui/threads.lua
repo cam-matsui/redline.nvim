@@ -102,7 +102,7 @@ local function thread_key(c)
     elseif c.pending_thread or c.reply_to then
         return 'r' .. tostring(c.pending_thread or c.reply_to)
     end
-    return 'd' .. c.id
+    return 'd' .. (c.local_thread or c.id)
 end
 
 ---Chronological order within a thread: existing (remote) comments first, in
@@ -121,6 +121,9 @@ local function thread_order(a, b)
             return a.remote.created_at < b.remote.created_at -- ISO 8601 sorts lexically
         end
         return tostring(a.remote.gh_id or a.remote.node_id) < tostring(b.remote.gh_id or b.remote.node_id)
+    end
+    if type(a.id) ~= type(b.id) then
+        return tostring(a.id) < tostring(b.id)
     end
     return a.id < b.id
 end

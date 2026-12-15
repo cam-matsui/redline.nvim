@@ -20,7 +20,7 @@ M.PREAMBLE = {
 ---@return string|nil nil when there is nothing to export
 function M.render(session)
     local comments = require('redline.comments').ordered(session, function(c)
-        return not c.remote and c.state ~= 'submitted'
+        return not c.remote and not c.is_resolved and c.state ~= 'submitted'
     end)
     if #comments == 0 then
         return nil

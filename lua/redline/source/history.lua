@@ -12,7 +12,9 @@ local function parent_or_empty(root, oid, cb)
         if parent then
             cb(parent)
         else
-            git.empty_tree(root, cb)
+            git.empty_tree(root, function(tree)
+                cb(tree, true)
+            end)
         end
     end)
 end
@@ -24,7 +26,7 @@ function M.create(root, first, last, cb, inclusive)
             cb(nil, 'Unknown revision: ' .. (last or first))
             return
         end
-        local function with_base(base)
+        local function with_base(base, includes_root)
             if not base then
                 cb(nil, 'Cannot resolve the comparison base')
                 return
@@ -38,6 +40,7 @@ function M.create(root, first, last, cb, inclusive)
                     or ('Range ' .. base:sub(1, 8) .. '..' .. head:sub(1, 8))
                 local source = require('redline.source').local_source(kind, title, base, workspace.root, head)
                 source.base_oid, source.head_oid, source.workspace = base, head, workspace
+                source.includes_root = includes_root
                 cb(source)
             end)
         end

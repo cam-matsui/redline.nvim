@@ -343,6 +343,69 @@ function M.show(lines, marks, title)
     return buf, win
 end
 
+-- Keep paths as data, not text to be parsed out of a rendered row.
+local function local_overview(session, commits)
+    local src, b = session.source, builder()
+    local width = math.max(1, math.min(WIDTH, vim.o.columns - 8))
+    local added, deleted, viewed = 0, 0, 0
+    for _, file in ipairs(session.files) do
+        added, deleted = added + file.additions, deleted + file.deletions
+        if session.viewed and session.viewed[file.path] then
+            viewed = viewed + 1
+        end
+    end
+    b.line(src.title, hl.title)
+    b.line(
+        ('%d/%d viewed   ·   +%d −%d   ·   %d comments'):format(
+            viewed,
+            #session.files,
+            added,
+            deleted,
+            #session.comments
+        ),
+        hl.meta
+    )
+    b.line(session.root:gsub('[\r\n]', ' '), hl.meta)
+    if src.base_oid then
+        b.line(
+            ('Base %s  →  %s'):format(
+                src.base_oid:sub(1, 10),
+                src.head_oid and src.head_oid:sub(1, 10) or 'working tree'
+            ),
+            hl.hash
+        )
+    end
+    section(b, src.kind == 'range' and 'Commits' or src.kind == 'commit' and 'Commit' or 'Current HEAD', width)
+    for _, line in ipairs(commits or { 'No commit details available' }) do
+        b.line(
+            line,
+            vim.startswith(line, 'commit ') and hl.hash or vim.startswith(line, 'Author:') and hl.author or nil
+        )
+    end
+    section(b, 'Changed files · Enter to open', width)
+    for _, file in ipairs(session.files) do
+        local path = file.old_path and (file.old_path .. ' → ' .. file.path) or file.path
+        local row = b.line(
+            (' %s  %s   +%d −%d'):format(file.status, path:gsub('[\r\n\t]', ' '), file.additions, file.deletions)
+        )
+        b.links[row + 1] = file.path
+    end
+    local buf, win = M.show(b.lines, b.marks, ' Review overview ')
+    vim.keymap.set('n', '<CR>', function()
+        local path = b.links[vim.api.nvim_win_get_cursor(win)[1]]
+        if not path or session.closed then
+            return
+        end
+        for i, file in ipairs(session.files) do
+            if file.path == path then
+                vim.api.nvim_win_close(win, false)
+                require('redline.session').goto_file(i, nil, session)
+                return
+            end
+        end
+    end, { buffer = buf })
+end
+
 ---Fetch and display the overview for the active review session.
 function M.open()
     local session = require('redline.session').current
@@ -352,16 +415,16 @@ function M.open()
     local src, pr = session.source, session.pr
     if not pr then
         local git = require('redline.git')
-        local args = src.kind == 'range'
-                and { 'log', '--format=fuller', '--decorate', src.base_oid .. '..' .. src.head_oid, '--' }
-            or { 'show', '--no-patch', '--format=fuller', '--decorate', src.head_oid or 'HEAD', '--' }
+        local args = { 'show', '--no-patch', '--format=fuller', '--decorate', src.head_oid or 'HEAD', '--' }
+        if src.kind == 'range' then
+            local range = src.includes_root and src.head_oid or src.base_oid .. '..' .. src.head_oid
+            args = { 'log', '--format=%h  %s%n    %an · %as%n%b', '--decorate', range, '--' }
+        end
         git.run(args, { cwd = session.root, silent = true }, function(result)
-            if require('redline.session').current ~= session then
+            if require('redline.session').current ~= session or session.closed then
                 return
             end
-            local lines = { src.title, '', ('%d changed files · %s'):format(#session.files, session.root), '' }
-            vim.list_extend(lines, result or { 'No commit details available' })
-            M.show(lines, {}, ' ' .. src.title .. ' ')
+            local_overview(session, result)
         end)
         return
     end
