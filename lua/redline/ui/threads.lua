@@ -10,8 +10,6 @@ local util = require('redline.ui.util')
 
 local M = {}
 
-local ns = vim.api.nvim_create_namespace('redline.threads')
-
 ---When true only the sign markers are shown (:Review toggle-threads).
 M.collapsed = false
 
@@ -233,8 +231,7 @@ local function thread_card(comments, width)
 end
 
 ---@param session redline.Session
-function M.marks(session, side, buf, win)
-    local shown = session.shown
+function M.marks(session, side, buf, win, shown)
     if not shown then
         return {}
     end
@@ -255,7 +252,7 @@ function M.marks(session, side, buf, win)
         local list = threads[key]
         table.sort(list, thread_order)
         local root = list[1]
-        local _, line = require('redline.session').display(session, root)
+        local _, line = require('redline.session').display(session, root, shown, buf)
         if line and line >= 1 and line <= vim.api.nvim_buf_line_count(buf) then
             local label = root.is_resolved and 'resolved'
                 or root.state == 'pending' and 'pending on GitHub'
@@ -284,26 +281,6 @@ end
 
 function M.decorate(session)
     require('redline.render.split').draw(session)
-end
-
----Number of virtual lines currently rendered for the thread anchored at
----`line` in `buf` (0 when threads are collapsed or none exist). Used to open a
----reply input below the whole thread rather than mid-thread.
----@param buf integer
----@param line integer 1-based
----@return integer
-function M.thread_height(buf, line)
-    if not (buf and vim.api.nvim_buf_is_valid(buf)) then
-        return 0
-    end
-    local marks = vim.api.nvim_buf_get_extmarks(buf, ns, { line - 1, 0 }, { line - 1, -1 }, { details = true })
-    local h = 0
-    for _, m in ipairs(marks) do
-        if m[4].virt_lines then
-            h = h + #m[4].virt_lines
-        end
-    end
-    return h
 end
 
 -- Exposed for tests.

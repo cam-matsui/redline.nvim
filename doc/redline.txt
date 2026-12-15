@@ -17,8 +17,8 @@ COMMANDS                                                    *redline-commands*
 :Review pr [number|url]      GitHub PR (or pick from open PRs)
 :Review requests             Pick a PR requesting your review
 :Review files                Focus, hide, or restore the files panel
-:Review split                Toggle inline / side-by-side
-:Review back                 Return to the selected changed file
+:Review split                Toggle side-by-side for the focused file
+:Review back                 Return to this pane's selected changed file
 :Review overview             View metadata for the reviewed target
 :Review browse               Open the current PR in your browser
 :Review help                 Show active review shortcuts
@@ -45,7 +45,7 @@ COMMANDS                                                    *redline-commands*
 
 MAPPINGS                                                    *redline-mappings*
 
-<leader>rd      Toggle inline / side-by-side
+<leader>rd      Toggle side-by-side for the focused file
 <leader>ro      Open overview
 <leader>rf      Files panel
 <leader>rb      Back to selected file
@@ -81,6 +81,20 @@ The bracket shortcuts are scoped to review panes and skip existing mappings.
 Set keymaps.brackets to false to disable them. Native ]c / [c still work in
 split view. Existing <Plug>(Review*) targets remain available.
 
+REVIEW PANES                                               *redline-panes*
+
+Use |:split|, |:vsplit|, |CTRL-W_s| or |CTRL-W_v| in a review pane to open
+another inline view. Panes have independent files, cursors, and viewports.
+If two panes show the same file, they share its editable buffer, undo
+history, and discussions. Inline deletions align and scroll horizontally
+with the updated code. File and change motions use the focused pane; choosing
+a file from Changed files opens it in the last focused review pane.
+
+:Review split uses one native Original/Updated pair per tab. Toggling it in
+another pane returns the previous pair to inline and compares the new file.
+Other inline panes keep their files. Redline will not join an unrelated
+native diff; it uses inline rendering instead.
+
 COMMENT COMPOSER                                        *redline-composer*
 
 For comments, suggestions, replies, and edits, the composer opens below
@@ -111,13 +125,15 @@ in that preview to save it. Untracked files and unsaved text are excluded.
 PENDING REVIEWS                                             *redline-pending*
 
 A PR file is written by Neovim. A successful save of that file then queues
-eligible suggestions for the authenticated user's GitHub pending review. Saving
-again updates the suggestions; saving an undo removes owned suggestions.
+eligible suggestions for the authenticated user's GitHub pending review. A
+buffer visible in multiple panes still queues sync only once per save.
+Saving again updates suggestions; saving an undo removes owned suggestions.
 Unsaved text and unrelated external file writes are not sent. The spinner
 tracks GitHub calls. Offline writes and failed operations remain recoverable in
 stdpath('state')/redline/pending. Journals can contain code and draft text.
 Submission checks the last captured file contents against disk. If a formatter
 changed the file after the write, inspect and save it again before submitting.
+
 :Review submit opens one form showing your account, pinned commit, pending
 comments (including browser drafts) and local-only exclusions. Form controls:
   j / k           Move through the form

@@ -2,11 +2,10 @@
 ---implements:
 ---
 ---  open(session)                        create the tab/window layout
----  show_file(session, entry, base, head) populate the view for one file
+---  show_file(session, pane, entry, base, head, pinned, opts)
 ---  close(session)                       tear the layout down
----  target_buf(session, side)            buffer comments anchor to per side
 ---
----Only 'split' (side-by-side native diff) ships today; 'unified' is reserved.
+---Inline and native split use the same renderer and file buffers.
 
 local M = {}
 

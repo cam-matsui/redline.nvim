@@ -51,6 +51,18 @@ local function remark(id, author, can_update)
     }
 end
 
+local function view(s)
+    local win, buf = api.nvim_get_current_win(), api.nvim_get_current_buf()
+    return {
+        session = s,
+        path = 'a.py',
+        side = 'RIGHT',
+        win = win,
+        buf = buf,
+        shown = { entry = { path = 'a.py' }, pinned = api.nvim_buf_get_lines(buf, 0, -1, false) },
+    }
+end
+
 local function edit_fixture(s)
     local sent, warnings = {}, {}
     local remote = {}
@@ -102,7 +114,7 @@ describe('review comment editing', function()
             item(root)
             item(reply)
             sessions.context = function()
-                return { session = s, path = 'a.py', side = 'RIGHT' }
+                return view(s)
             end
             vim.ui.select = function()
                 error('only one editable comment')
@@ -124,7 +136,7 @@ describe('review comment editing', function()
             item(first, 'PENDING')
             item(second)
             sessions.context = function()
-                return { session = s, path = 'a.py', side = 'RIGHT' }
+                return view(s)
             end
             vim.ui.select = function(options, opts, cb)
                 eq(2, #options)

@@ -29,9 +29,6 @@ local function create(s, c)
     s.next_comment_id = s.next_comment_id + 1
     if not s.pr then
         c.local_thread = c.local_thread or c.id
-        if not c.digest then
-            require('redline.local_review').anchor(s, c)
-        end
     end
     s.comments[#s.comments + 1] = c
     change(s, c)
@@ -42,7 +39,7 @@ local function canonical(ctx, first, last, file)
     if not s.pr then
         return first, last, true
     end
-    local shown = s.shown
+    local shown = ctx.shown
     if not shown or shown.entry.path ~= ctx.path or not shown.entry.verified then
         vim.notify('redline: file does not have a verified PR anchor')
         return
@@ -51,8 +48,7 @@ local function canonical(ctx, first, last, file)
         return nil, nil, true
     end
     if ctx.side == 'RIGHT' then
-        local live = vim.api.nvim_buf_get_lines(ctx.buf, 0, -1, false)
-        first, last = coords.range(coords.hunks(shown.pinned or {}, live), first, last, true)
+        first, last = coords.range(coords.projection(shown, ctx.buf), first, last, true)
     end
     local patch = s.pr.patches[ctx.path]
     if
@@ -69,7 +65,7 @@ local function canonical(ctx, first, last, file)
 end
 
 local function compose(ctx, first, last, file, suggestion)
-    local line = vim.api.nvim_win_get_cursor(0)[1]
+    local line = vim.api.nvim_win_get_cursor(ctx.win)[1]
     first, last = first or line, last or first or line
     if first > last then
         first, last = last, first
@@ -91,26 +87,30 @@ local function compose(ctx, first, last, file, suggestion)
             { plain = true }
         )
     end
+    local draft = {
+        path = ctx.path,
+        side = ctx.side,
+        line = not file and b or nil,
+        start_line = not file and a ~= b and a or nil,
+        start_side = not file and a ~= b and ctx.side or nil,
+        subject_type = file and 'FILE' or 'LINE',
+        kind = suggestion and 'suggestion' or 'comment',
+    }
+    if not ctx.session.pr then
+        require('redline.local_review').anchor(draft, ctx.buf)
+    end
     require('redline.ui.input').open({
         title = title,
         initial = seed,
         cursor = seed and { 2, 0 },
-        anchor = not file and { win = vim.api.nvim_get_current_win(), buf = ctx.buf, line = first, last = last } or nil,
+        anchor = not file and { win = ctx.win, buf = ctx.buf, line = first, last = last } or nil,
         on_confirm = function(lines)
             local body = table.concat(lines, '\n')
             if vim.trim(body) == '' then
                 return
             end
-            create(ctx.session, {
-                path = ctx.path,
-                side = ctx.side,
-                line = not file and b or nil,
-                start_line = not file and a ~= b and a or nil,
-                start_side = not file and a ~= b and ctx.side or nil,
-                subject_type = file and 'FILE' or 'LINE',
-                body = body,
-                kind = suggestion and 'suggestion' or 'comment',
-            })
+            draft.body = body
+            create(ctx.session, draft)
         end,
     })
 end
@@ -135,12 +135,12 @@ function M.suggest_visual()
 end
 
 local function under_cursor(ctx)
-    local line = vim.api.nvim_win_get_cursor(0)[1]
+    local line = vim.api.nvim_win_get_cursor(ctx.win)[1]
     return vim.tbl_filter(function(c)
         if c.path ~= ctx.path or c.side ~= ctx.side then
             return false
         end
-        local a, b = session.display(ctx.session, c)
+        local a, b = session.display(ctx.session, c, ctx.shown, ctx.buf)
         return a and b and line >= a and line <= b
     end, ctx.session.comments)
 end
@@ -202,7 +202,7 @@ local function discussion_anchor(s, c)
     local win = vim.api.nvim_get_current_win()
     local ctx = session.context(s, win)
     if ctx and ctx.path == c.path and ctx.side == c.side then
-        local first, last = session.display(s, c)
+        local first, last = session.display(s, c, ctx.shown, ctx.buf)
         if first then
             return { win = win, buf = ctx.buf, line = first, last = last, decorations = true }
         end
@@ -300,8 +300,8 @@ function M.edit(c, s, done, compose)
     local open = compose or require('redline.ui.input').open
     open({
         title = title,
-        anchor = not compose and discussion_anchor(s, snapshot) or nil,
         initial = vim.split(starting, '\n', { plain = true }),
+        anchor = not compose and discussion_anchor(s, snapshot) or nil,
         on_confirm = function(lines)
             if s.closed then
                 return
@@ -436,8 +436,8 @@ function M.reply(c, s)
         return
     end
     require('redline.ui.input').open({
-        anchor = discussion_anchor(s, c),
         title = c.remote and (' Reply to @' .. c.remote.author .. ' ') or ' Reply to discussion ',
+        anchor = discussion_anchor(s, c),
         on_confirm = function(lines)
             local body = table.concat(lines, '\n')
             if vim.trim(body) ~= '' then
@@ -575,23 +575,27 @@ function M.goto_comment(c)
     end
     for i, e in ipairs(s.files) do
         if e.path == c.path then
-            if c.side == 'LEFT' then
-                s.mode = 'split'
-            end
-            session.goto_file(i, function()
-                local win = c.side == 'LEFT' and s.layout.left_win or s.layout.right_win
-                local _, line = session.display(s, c)
-                if
-                    win
-                    and vim.api.nvim_win_is_valid(win)
-                    and vim.api.nvim_get_current_tabpage() == s.layout.tabpage
-                then
-                    vim.api.nvim_set_current_win(win)
+            local left = c.side == 'LEFT'
+            session.goto_file(i, function(p, focus)
+                local l = s.layout
+                local win = p.win
+                if left then
+                    if l.pair_pane ~= p or not l.left_win then
+                        return vim.notify('redline: Original is not available; try reading the discussion')
+                    end
+                    win = l.left_win
+                end
+                local ctx = session.context(s, win)
+                if ctx then
+                    local _, line = session.display(s, c, ctx.shown, ctx.buf)
+                    if focus then
+                        vim.api.nvim_set_current_win(win)
+                    end
                     if line then
                         pcall(vim.api.nvim_win_set_cursor, win, { line, 0 })
                     end
                 end
-            end)
+            end, s, { mode = left and 'split' or nil })
             return
         end
     end
@@ -670,7 +674,7 @@ end
 M.diff_hunks = coords.hunks
 M.remap_line = coords.line
 
-function M.remap(s, done)
+function M.remap(s, done, current)
     local entries, paths = {}, {}
     for _, e in ipairs(s.files) do
         entries[e.path] = e
@@ -682,6 +686,9 @@ function M.remap(s, done)
     end
     local queue = vim.tbl_keys(paths)
     local function step()
+        if s.closed or (current and not current()) then
+            return
+        end
         local path = table.remove(queue)
         if not path then
             if next(paths) then
@@ -691,6 +698,9 @@ function M.remap(s, done)
             return
         end
         local function reanchor(head)
+            if s.closed or (current and not current()) then
+                return
+            end
             local map = head and coords.hunks(s.head_snapshots[path], head)
             for _, c in ipairs(s.comments) do
                 if c.path == path and c.side == 'RIGHT' and c.line and not c.remote and c.state ~= 'outdated' then

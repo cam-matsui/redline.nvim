@@ -2,7 +2,7 @@
 
 Code review as a thin layer on your Neovim buffers. Open the codebase at the revision you're reviewing, rather than opening a copy of a patch in a separate editor.
 
-- Inline diffs, a changed-files tree on the right, and a side-by-side toggle.
+- Independent inline diffs in ordinary Neovim splits, a changed-files tree, and an optional native side-by-side comparison.
 - Real file buffers: use your own LSP mappings, `gf`, search, jumplist, editors, formatters, and undo.
 - Review uncommitted changes, one commit, a contiguous range, or a GitHub PR.
 - In PR reviews, an ordinary save syncs eligible edits as **pending GitHub suggestions**. Only explicit submission publishes a pending review. Editing or deleting an existing GitHub comment and resolving a thread are direct GitHub actions.
@@ -52,7 +52,7 @@ The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in sou
 
 | Key | Action |
 |---|---|
-| `<leader>rd` | Toggle inline / side-by-side; use the old side to select deleted lines |
+| `<leader>rd` | Toggle side-by-side for the focused file; use Original to select deleted lines |
 | `<leader>ro` | PR, commit, range, or checkout overview |
 | `<leader>rf` | Focus / hide / reopen changed files |
 | `<leader>rb` | Return to the selected review file after exploring |
@@ -74,7 +74,9 @@ The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in sou
 
 In the file panel: `<Enter>` opens a file or toggles a directory, `h`/`l` collapse/expand, `/` filters, `m` filters by CODEOWNERS, `u` shows unresolved threads, `d` shows drafts, `v` marks a file viewed, `a` clears filters, `?` shows help, and `q` hides the panel. `:Review list` includes outdated and file-level discussions. `:Review comment-file` creates a file-level comment.
 
-In inline view, deleted rows start at the same code column as the editable lines and scroll horizontally with them. In split view, the original pane uses red, the updated pane uses green, and unchanged code keeps your theme. Set `diff = { style = 'native' }` to use your theme's native diff highlighting, or `diff = { word_highlight = false }` to omit the stronger changed-text backgrounds. If another native diff is active in the review tab, Redline shows its inline view rather than joining that comparison.
+Use `:split`, `:vsplit`, `Ctrl-w s`, or `Ctrl-w v` from a review pane for another inline view. Each pane can show a different file and keep its own cursor and scroll position. Two views of the same file share its real buffer, undo history, and discussions. Change and file motions act in the focused pane; choosing a file in the sidebar targets the last focused review pane.
+
+Side-by-side mode uses one native Original/Updated pair per tab. Toggling it in another pane moves the pair to that file and returns the previous file to inline without changing the other panes' files. In inline view, deleted rows start at the same code column as the editable lines and scroll horizontally with them. In split view, the original pane uses red, the updated pane uses green, and unchanged code keeps your theme. Set `diff = { style = 'native' }` to use your theme's native diff highlighting, or `diff = { word_highlight = false }` to omit the stronger changed-text backgrounds. If another native diff is active in the review tab, Redline shows its inline view rather than joining that comparison.
 
 The changed-files sidebar shows just the active shortcut for opening the full shortcuts pane (by default, `<leader>r?`).
 
@@ -96,7 +98,7 @@ An unchanged suggestion keeps its ID. A new body updates that ID. When ranges mo
 
 If an explanation would be lost, an external suggestion overlaps your edit, or a draft changes in the browser, open `:Review status`. Use `r` to reconcile, `gx` to inspect GitHub, or `q` to leave the conflict paused. `g` keeps GitHub’s version; `l` confirms the displayed local proposals when safe. Use `e` on a proposed item to edit its explanation before confirming. `p` previews the tracked file’s complete on-disk diff against the pinned head; use `:write {path}` in that preview to save it. These decisions do not overwrite source files.
 
-Saving first writes the source file normally, then Redline converts eligible saved replacements into suggestions against the pinned PR head. A spinner indicates GitHub activity. Rapid saves converge to the most recent saved contents; saving an undo removes your corresponding generated draft. Unsaved edits and formatter changes made externally after a write aren't automatically sent. If the last captured file changes on disk, status and submission preflight ask you to inspect it and save again. Redline observes writes to the PR worktree while its review tab is open, including writes in other windows. It does not upload edits in the original checkout.
+Saving first writes the source file normally, then Redline converts eligible saved replacements into suggestions against the pinned PR head. A spinner indicates GitHub activity. Rapid saves converge to the most recent saved contents; saving an undo removes your corresponding generated draft. Unsaved edits and formatter changes made externally after a write aren't automatically sent. If the last captured file changes on disk, status and submission preflight ask you to inspect it and save again. Redline observes writes to the PR worktree while its review tab is open, including writes in other windows. A save of a buffer shared by multiple panes queues sync once. Redline does not upload edits in the original checkout.
 
 Redline resumes an existing pending review for the authenticated account when the revision matches. `:Review status` reports queued, blocked, and unacknowledged operations; `:Review sync` retries recovery. If a request might have succeeded, Redline reads the pending review before deciding whether it is safe to continue. Edits outside supported GitHub patch ranges stay local.
 

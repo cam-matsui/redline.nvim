@@ -94,7 +94,7 @@ function M.watch(s)
 end
 
 local function hint(s, width)
-    local keys = require('redline.command').active_shortcuts(s.layout.right_win).Help
+    local keys = require('redline.command').active_shortcuts(s.active and s.active.win).Help
     local key = keys and keys[1]
     if not key or vim.fn.strdisplaywidth(key) > width then
         return

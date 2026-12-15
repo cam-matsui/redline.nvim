@@ -108,7 +108,7 @@ function M.render(s)
         return
     end
     local width = math.max(1, api.nvim_win_get_width(win) - 1)
-    local active = s.shown and s.shown.entry.path
+    local active = s.active and s.active.shown and s.active.shown.entry.path
     local view = api.nvim_win_call(win, vim.fn.winsaveview)
     local indices, counts = require('redline.session').visible_indices(s)
     local root = tree()

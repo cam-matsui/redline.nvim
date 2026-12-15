@@ -3,26 +3,17 @@ local M = {}
 local installed = {}
 
 local function code_window(s, win)
-    if not s or s.closed or not s.shown then
-        return false
-    end
-    local l = s.layout
-    return (win == l.right_win and api.nvim_win_get_buf(win) == l.right_buf)
-        or (win == l.left_win and api.nvim_win_get_buf(win) == l.left_buf)
+    return require('redline.session').review_view(s, win)
 end
 
-local function targets(s, buf)
-    local f = s.shown
-    local tick = api.nvim_buf_get_changedtick(buf)
-    if f.navigation and f.navigation.tick == tick and f.navigation.buf == buf then
-        return f.navigation.lines
-    end
+local function targets(f, buf)
     local coord = require('redline.coordinates')
-    local live = api.nvim_buf_get_lines(buf, 0, -1, false)
-    if #live == 1 and live[1] == '' and not vim.bo[buf].endofline then
-        live = {}
+    local state = coord.snapshot(f, buf)
+    if state.navigation then
+        return state.navigation
     end
-    local inputs = f.change_inputs and f.change_inputs.tick == tick and f.change_inputs
+    local live = state.lines
+    local inputs = state.change_inputs
     local ranges, lines = {}, {}
     local function collect(hunks)
         for _, h in ipairs(hunks) do
@@ -34,7 +25,7 @@ local function targets(s, buf)
         collect(inputs and #inputs.edits == 0 and inputs.author or coord.hunks(f.base or {}, live))
     end
     if f.pinned then
-        collect(inputs and inputs.edits or coord.hunks(f.pinned, live))
+        collect(coord.projection(f, buf))
     end
     table.sort(ranges, function(a, b)
         return a[1] < b[1]
@@ -46,25 +37,26 @@ local function targets(s, buf)
         end
         stop = math.max(stop, r[2])
     end
-    f.navigation = { buf = buf, tick = tick, lines = lines }
+    state.navigation = lines
     return lines
 end
 
 function M.change(delta)
     local s = require('redline.session').current
     local win = api.nvim_get_current_win()
-    if not code_window(s, win) then
+    local pane, side = code_window(s, win)
+    if not pane then
         return vim.notify('redline: place the cursor in a reviewed file')
     end
     if vim.wo[win].diff then
         vim.cmd.normal({ args = { vim.v.count1 .. (delta > 0 and ']c' or '[c') }, bang = true })
         return
     end
-    local f = s.shown
-    if win ~= s.layout.right_win or f.entry.binary or f.too_large then
+    local f = pane.shown
+    if side ~= 'RIGHT' or f.entry.binary or f.too_large then
         return vim.notify('redline: no text comparison available')
     end
-    local lines = targets(s, api.nvim_win_get_buf(win))
+    local lines = targets(f, pane.buf)
     local line = api.nvim_win_get_cursor(win)[1]
     local index = delta > 0 and 1 or #lines
     while lines[index] and (delta > 0 and lines[index] <= line or delta < 0 and lines[index] >= line) do
@@ -135,17 +127,21 @@ function M.update(s)
     local desired = {}
     local config = require('redline.config').get().keymaps
     if not s.closed and config.enabled and config.brackets then
-        local l = s.layout
-        for _, win in ipairs({ l.right_win or -1, l.left_win or -1 }) do
-            if api.nvim_win_is_valid(win) and code_window(s, win) then
-                local buf = api.nvim_win_get_buf(win)
-                desired[buf] = true
-                if not installed[buf] then
-                    installed[buf] = { maps = {}, sessions = {} }
-                    install(buf, installed[buf])
-                end
-                installed[buf].sessions[s] = true
+        for win, p in pairs(s.panes or {}) do
+            if code_window(s, win) then
+                desired[p.buf] = true
             end
+        end
+        local l = s.layout
+        if l.left_win and code_window(s, l.left_win) then
+            desired[l.left_buf] = true
+        end
+        for buf in pairs(desired) do
+            if not installed[buf] then
+                installed[buf] = { maps = {}, sessions = {} }
+                install(buf, installed[buf])
+            end
+            installed[buf].sessions[s] = true
         end
     end
     for buf in pairs(s.nav_buffers or {}) do

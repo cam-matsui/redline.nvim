@@ -99,7 +99,8 @@ describe('native PR workflow', function()
         local original_index = git(root, 'diff', '--cached')
         local old_cwd = vim.fn.getcwd()
         local origin = api.nvim_get_current_tabpage()
-        local old_view, old_api, old_threads, old_pending = gh.pr_view, gh.api, github.threads, github.pending
+        local old_view, old_api, old_threads, old_pending, old_mutate =
+            gh.pr_view, gh.api, github.threads, github.pending, github.mutate
         local id = 'fixture-' .. tostring(vim.uv.hrtime())
         local url = 'https://github.com/redline-test/example/pull/42'
         local read_events = {}
@@ -129,13 +130,49 @@ describe('native PR workflow', function()
         github.threads = function(_, cb)
             cb({})
         end
+        local remote = {
+            viewer = { id = 'sample', login = 'fixture' },
+            head_oid = head,
+            base_oid = base,
+            state = 'OPEN',
+            review = { id = 'review-fixture', state = 'PENDING', commit = { oid = head } },
+            comments = {},
+        }
         github.pending = function(_, cb)
-            cb({ viewer = { id = 'sample' }, head_oid = head, base_oid = base, state = 'OPEN', comments = {} })
+            cb(vim.deepcopy(remote))
         end
-        local old_capture = require('redline.sync').capture
-        local saves = {}
-        require('redline.sync').capture = function(s, path, bytes)
+        local sync = require('redline.sync')
+        local old_capture = sync.capture
+        local saves, mutations = {}, {}
+        sync.capture = function(s, path, bytes, err)
             saves[#saves + 1] = { s = s, path = path, bytes = bytes }
+            old_capture(s, path, bytes, err)
+        end
+        github.mutate = function(_, action, input, cb, guard)
+            assert(guard)
+            guard(true, function(ok, reason)
+                assert(ok, reason or 'mutation refused by preflight')
+                mutations[#mutations + 1] = { action = action, input = vim.deepcopy(input) }
+                eq('create', action)
+                eq(remote.review.id, input.pullRequestReviewId)
+                local id = 'comment-fixture'
+                local draft = {
+                    id = id,
+                    body = input.body,
+                    state = 'PENDING',
+                    path = input.path,
+                    line = input.line,
+                    side = input.side,
+                    subjectType = input.subjectType,
+                    viewerCanUpdate = true,
+                    thread_id = 'thread-fixture',
+                    author = { login = remote.viewer.login },
+                    updatedAt = 'fixture-v1',
+                    pullRequestReview = { id = remote.review.id },
+                }
+                remote.comments[id] = draft
+                cb(vim.deepcopy(draft))
+            end)
         end
         local s, client, methods, hover
         local ok, err = xpcall(function()
@@ -203,11 +240,28 @@ describe('native PR workflow', function()
             wait(function()
                 return api.nvim_get_current_buf() == original_buf
             end, 'return to diff')
+            local first = api.nvim_get_current_win()
+            vim.cmd.split()
+            local second = api.nvim_get_current_win()
+            assert(second ~= first)
+            eq(original_buf, api.nvim_win_get_buf(first))
+            eq(original_buf, api.nvim_win_get_buf(second))
+            eq(client, vim.lsp.get_clients({ name = 'redline-fixture', bufnr = original_buf })[1].id)
             api.nvim_buf_set_lines(original_buf, 1, 2, false, { 'value = LIMIT + 99' })
+            eq(0, #saves, 'unsaved shared edit triggered sync')
             vim.cmd.write()
+            wait(function()
+                return not s.writer.busy and not s.writer.scheduled
+            end, 'one shared-buffer save settled')
+            eq(nil, s.writer.error)
             eq(1, #saves)
             eq('a.py', saves[1].path)
             assert(saves[1].bytes:find('LIMIT + 99', 1, true))
+            eq(1, #mutations)
+            eq(1, vim.tbl_count(remote.comments))
+            eq('PENDING', remote.review.state)
+            eq(2, mutations[1].input.line)
+            assert(mutations[1].input.body:find('LIMIT + 99', 1, true))
             renderer.toggle(s)
             eq(original_buf, s.layout.right_buf)
             renderer.toggle(s)
@@ -218,8 +272,9 @@ describe('native PR workflow', function()
             eq(original_index, git(root, 'diff', '--cached'))
             eq('from helper import LIMIT\nvalue = LIMIT', git(root, 'show', 'HEAD:a.py'))
         end, debug.traceback)
-        gh.pr_view, gh.api, github.threads, github.pending = old_view, old_api, old_threads, old_pending
-        require('redline.sync').capture = old_capture
+        gh.pr_view, gh.api, github.threads, github.pending, github.mutate =
+            old_view, old_api, old_threads, old_pending, old_mutate
+        sync.capture = old_capture
         api.nvim_del_augroup_by_id(group)
         if client then
             vim.lsp.stop_client(client, true)
