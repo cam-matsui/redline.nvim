@@ -148,6 +148,8 @@ describe('overview render', function()
             near_top()
             local desc = find('── Description')
             local wide = #api.nvim_buf_get_lines(buf, desc - 1, desc, false)[1]
+            -- A headless fixture has no attached UI to emit WinScrolled.
+            api.nvim_exec_autocmds('WinScrolled', { pattern = tostring(win) })
             vim.o.columns, vim.o.lines = 70, 31
             api.nvim_exec_autocmds('VimResized', {})
             eq(find('✓ build'), api.nvim_win_get_cursor(win)[1])
