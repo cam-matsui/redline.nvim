@@ -134,6 +134,11 @@ describe('review submission', function()
             remote.comments.browser.body = 'Changed in browser during preview'
         end, false)
     end)
+    it('refuses a changed GitHub anchor even when ID, body and timestamp are unchanged', function()
+        scenario(function(remote)
+            remote.comments.browser.line = 9
+        end, false)
+    end)
     it('refuses a changed authenticated account', function()
         scenario(function(remote)
             remote.viewer.id = 'not-the-same-viewer'

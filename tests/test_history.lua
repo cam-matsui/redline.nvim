@@ -63,6 +63,21 @@ describe('historical workspaces', function()
         vim.fn.writefile({ 'review edit' }, src.workspace.root .. '/a.txt')
         eq('', repo(src.workspace.root, 'diff', '--cached'))
         assert(repo(src.workspace.root, 'diff'):find('+review edit', 1, true))
+        local patch
+        require('redline.patch').build({ root = src.workspace.root, source = src }, nil, function(data)
+            patch = data
+        end)
+        wait(function()
+            return patch
+        end)
+        assert(patch:find('-base', 1, true) and patch:find('+review edit', 1, true))
+        local clean = vim.fn.tempname()
+        repo(dir, 'worktree', 'add', '--detach', clean, first)
+        local applied = vim.system({ 'git', 'apply', '--check', '-' }, { cwd = clean, stdin = patch }):wait()
+        eq(0, applied.code)
+        eq(0, vim.system({ 'git', 'apply', '-' }, { cwd = clean, stdin = patch }):wait().code)
+        eq({ 'review edit' }, vim.fn.readfile(clean .. '/a.txt'))
+        repo(dir, 'worktree', 'remove', '--force', clean)
         local again
         history.create(dir, first, nil, function(s)
             again = s

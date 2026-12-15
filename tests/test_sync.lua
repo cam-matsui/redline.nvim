@@ -594,6 +594,43 @@ describe('pending review synchronization', function()
         end)
     end)
 
+    it('verifies a lost submission by exact ID and preserves a newer draft', function()
+        fixture(function(s, w, remote, calls)
+            saved(s, 'timeout = 45')
+            local prior = github.review
+            local requested
+            github.review = function(_, id, cb)
+                requested = id
+                cb({
+                    id = id,
+                    state = 'COMMENTED',
+                    body = 'Done',
+                    viewerDidAuthor = true,
+                    pullRequest = { id = s.pr.node_id },
+                    commit = { oid = s.pr.head_oid },
+                })
+            end
+            w.data.in_flight = {
+                action = 'submit',
+                id = w.data.review,
+                event = 'COMMENT',
+                body = 'Done',
+                batch = vim.deepcopy(w.data.wanted),
+            }
+            remote.review, remote.comments = nil, {}
+            local later = { path = 'retry.py', side = 'RIGHT', line = 1, body = 'Later', kind = 'comment' }
+            sync.manual(s, later)
+            idle(w)
+            github.review = prior
+            eq('review-7', requested)
+            eq(nil, w.error)
+            eq(4, #calls)
+            eq('start', calls[3].action)
+            eq('Later', calls[4].input.body)
+            eq(1, vim.tbl_count(w.data.wanted))
+        end)
+    end)
+
     it('resumes an existing pending review rather than replacing it', function()
         fixture(function(s, w, remote, calls)
             remote.review = { id = 'review-7', state = 'PENDING', commit = { oid = 'head-1' } }

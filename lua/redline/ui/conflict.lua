@@ -5,32 +5,6 @@ local sync = require('redline.sync')
 local overview = require('redline.ui.overview')
 local M = {}
 
-local function patch(s, path)
-    require('redline.git').raw({
-        '--literal-pathspecs',
-        'diff',
-        '--binary',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--no-color',
-        s.pr.head_oid,
-        '--',
-        path,
-    }, { cwd = s.root }, function(result)
-        if s.closed or require('redline.session').current ~= s then
-            return
-        end
-        if result.code ~= 0 or result.stdout == '' then
-            vim.notify('redline: no tracked reviewer patch available for this file')
-            return
-        end
-        local lines = vim.split(result.stdout:gsub('\n$', ''), '\n', { plain = true })
-        local buf = overview.show(lines, {}, ' Reviewer patch · :write {path} to export ')
-        vim.bo[buf].filetype = 'diff'
-        vim.bo[buf].fileformat = 'unix'
-    end)
-end
-
 local function label(p)
     if not p.line then
         return p.path
@@ -109,7 +83,7 @@ function M.open(s, edited)
         return
     end
     map('p', function()
-        patch(s, issue.path)
+        require('redline.patch').open(s, issue.path)
     end)
     if next(w.data.saved) then
         return

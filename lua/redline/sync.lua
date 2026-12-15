@@ -2,7 +2,10 @@ local github = require('redline.github')
 local journal = require('redline.journal')
 local planner = require('redline.reconcile')
 local recovery = require('redline.recovery')
-local M = { writers = {} }
+local M = {
+    writers = {},
+    verdict_states = { COMMENT = 'COMMENTED', APPROVE = 'APPROVED', REQUEST_CHANGES = 'CHANGES_REQUESTED' },
+}
 
 local function same_commit(review, oid)
     return review
@@ -363,6 +366,34 @@ local function reconcile(w)
             finish(w, err or 'GitHub unavailable · drafts saved locally', true)
             return
         end
+        local pending = w.data.in_flight
+        if pending and pending.action == 'submit' and w.data.viewer == state.viewer.id and not state.review then
+            -- A lost submit response is never grounds to submit again. Inspect
+            -- exactly that review, not the most recent review on the PR.
+            github.review(w.pr, pending.id, function(review, problem)
+                if
+                    not review
+                    or not review.viewerDidAuthor
+                    or review.id ~= pending.id
+                    or type(review.pullRequest) ~= 'table'
+                    or review.pullRequest.id ~= w.pr.node_id
+                    or type(review.commit) ~= 'table'
+                    or review.commit.oid ~= w.pr.head_oid
+                    or review.body ~= pending.body
+                    or review.state ~= M.verdict_states[pending.event]
+                then
+                    return finish(w, problem or 'Unconfirmed submission; inspect GitHub before proceeding', true)
+                end
+                if not M.mark_submitted(w, pending.batch) then
+                    return finish(w, w.error, true)
+                end
+                for s in pairs(w.sessions) do
+                    require('redline.session').reload_threads(s)
+                end
+                reconcile(w)
+            end)
+            return
+        end
         local fence = M.fence(w, state)
         if fence then
             finish(w, fence, true)
@@ -682,13 +713,16 @@ function M.status(s)
     return lines
 end
 
-function M.mark_submitted(w)
-    for key, p in pairs(w.data.wanted) do
+function M.mark_submitted(w, batch)
+    for key, p in pairs(batch or w.data.wanted) do
+        if vim.deep_equal(p, w.data.wanted[key]) then
+            w.data.wanted[key] = nil
+        end
         if p.generated then
             w.data.submitted[key] = require('redline.suggestions').body(p.replacement)
         end
     end
-    w.data.review, w.data.in_flight, w.data.owned, w.data.wanted = nil, nil, {}, {}
+    w.data.review, w.data.in_flight, w.data.owned = nil, nil, {}
     return persist(w)
 end
 
