@@ -210,6 +210,9 @@ local function update_remote(s, c, body, done)
         function(result, err, unknown)
             if not result or result.id ~= r.node_id or result.body ~= body or result.state ~= expected then
                 session.reload_threads(s)
+                if done then
+                    done(false)
+                end
                 return vim.notify(
                     'redline: '
                         .. (err or 'Comment edit not confirmed')
@@ -271,7 +274,7 @@ local function update_remote(s, c, body, done)
     )
 end
 
-function M.edit(c, s, done)
+function M.edit(c, s, done, compose)
     if s.closed or not M.can_edit(c) then
         vim.notify('redline: this comment cannot be edited')
         return
@@ -282,7 +285,8 @@ function M.edit(c, s, done)
         or c.state == 'pending' and ' Edit pending comment (not published) '
         or c.remote and ' Edit published comment on GitHub '
         or ' Edit local comment '
-    require('redline.ui.input').open({
+    local open = compose or require('redline.ui.input').open
+    open({
         title = title,
         initial = vim.split(starting, '\n', { plain = true }),
         on_confirm = function(lines)

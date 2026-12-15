@@ -262,8 +262,7 @@ function M.review_requests(cb)
     }, {}, cb)
 end
 
----Submit the session's draft comments as one PR review, then send thread
----replies (GitHub's review endpoint doesn't accept in_reply_to).
+---Open the verified pending review, including replies, for explicit submission.
 function M.submit_review()
     local session = require('redline.session').current
     if not session then
