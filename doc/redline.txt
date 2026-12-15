@@ -135,6 +135,7 @@ CONFIGURATION                                            *redline-config*
   require('redline').setup({
     view = 'inline',
     panel = { position = 'right', width = 38 },
+    diff = { style = 'subtle', word_highlight = true },
     keymaps = { enabled = true },
     auto_refresh = false,
     gh = { cmd = 'gh' },
@@ -142,7 +143,8 @@ CONFIGURATION                                            *redline-config*
   })
 <
 
-Use `view = 'split'` to start in side-by-side mode. For local agent reviews,
+Use `view = 'split'` to start in side-by-side mode. Set `diff.style` to
+'native' to keep the colorscheme's diff colors. For local agent reviews,
 set `auto_refresh = true` and `export.destination = '.redline/review.md'`, then
 ignore that path in Git. Exported comments keep GitHub-style line ranges and
 suggestion fences.
