@@ -61,6 +61,36 @@ describe('overview render', function()
         assert(text:find('Please fix lint.', 1, true), 'comment body')
     end)
 
+    it('shows the pinned comparison, nullable stack decisions and full check links at narrow widths', function()
+        local pr = vim.deepcopy(PR)
+        pr.pinned, pr.headRefOid = '123456789', '987654321'
+        pr.stack = {
+            number = 8,
+            baseRefName = 'main',
+            position = 1,
+            size = 1,
+            entries = {
+                {
+                    position = 1,
+                    pullRequest = {
+                        number = 42,
+                        title = PR.title,
+                        state = 'OPEN',
+                        reviewDecision = vim.NIL,
+                        url = PR.url,
+                    },
+                },
+            },
+        }
+        pr.statusCheckRollup[1].detailsUrl = 'https://example.org/some/very/long/url/to/check'
+        local rows, _, links = overview._render(pr, 24)
+        local content = table.concat(rows, '\n')
+        assert(content:find('comparison changed', 1, true))
+        assert(content:find('Stack #8 · 1 of 1', 1, true))
+        assert(not content:find('vim.NIL', 1, true))
+        assert(vim.list_contains(vim.tbl_values(links), pr.statusCheckRollup[1].detailsUrl))
+    end)
+
     it('handles a missing body and empty conversation', function()
         local empty = vim.tbl_extend('force', PR, { body = '', comments = {} })
         local t = table.concat(overview._render(empty), '\n')
