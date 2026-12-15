@@ -1,147 +1,166 @@
----Source interface and the shared builder for local (git-based) sources.
----
----A Source feeds the session with files and file contents. Both callbacks are
----invoked on the main loop.
-
 local git = require('redline.git')
-
+local native = require('redline.native')
 local M = {}
 
----@class redline.Source
----@field kind 'worktree'|'branch'|'pr'
----@field title string shown in the panel header and export header
----@field can_submit boolean PR sources only
----@field pr redline.PrInfo|nil PR sources only; copied onto the session
----@field list_files fun(cb: fun(files: redline.FileEntry[]|nil))
----@field get_content fun(entry: redline.FileEntry, cb: fun(base: string[]|nil, head: string[]|nil)) nil base = added, nil head = deleted
----@field threads nil|fun(cb: fun(comments: redline.Comment[]|nil)) PR sources only: existing review comments
----@field owned nil|fun(paths: string[], cb: fun(owned: table<string, true>|nil)) PR sources only: CODEOWNERS ownership
+local function tokens(raw)
+    return vim.split(raw, '\0', { plain = true, trimempty = true })
+end
 
----Parse `git diff --name-status -M` output.
----@param lines string[]
----@return redline.FileEntry[]
-local function parse_name_status(lines)
-    local entries = {}
-    for _, line in ipairs(lines) do
-        local parts = vim.split(line, '\t', { plain = true })
-        local status = parts[1]:sub(1, 1)
-        if status == 'R' or status == 'C' then
-            table.insert(entries, {
-                path = parts[3],
-                old_path = parts[2],
-                status = 'R',
-                additions = 0,
-                deletions = 0,
-            })
-        elseif parts[2] then
-            table.insert(entries, {
-                path = parts[2],
-                status = status,
-                additions = 0,
-                deletions = 0,
-            })
+function M.parse_files(status, stats, untracked)
+    local fields, entries, by_path = tokens(status), {}, {}
+    local function put(path, kind, old_path)
+        if not path or by_path[path] then
+            return
+        end
+        local entry = { path = path, status = kind, old_path = old_path, additions = 0, deletions = 0 }
+        by_path[path] = entry
+        table.insert(entries, entry)
+    end
+    local i = 1
+    while fields[i] do
+        local kind = fields[i]:sub(1, 1)
+        if kind == 'R' or kind == 'C' then
+            put(fields[i + 2], kind, fields[i + 1])
+            i = i + 3
+        else
+            put(fields[i + 1], kind)
+            i = i + 2
         end
     end
+    fields, i = tokens(stats), 1
+    while fields[i] do
+        local add, del, path = fields[i]:match('^([^\t]+)\t([^\t]+)\t(.*)$')
+        if path == '' then -- Rename numstat encodes both paths as following NUL fields.
+            path = fields[i + 2]
+            i = i + 2
+        end
+        local e = by_path[path]
+        if e then
+            e.additions, e.deletions, e.binary = tonumber(add) or 0, tonumber(del) or 0, add == '-'
+        end
+        i = i + 1
+    end
+    for _, path in ipairs(tokens(untracked)) do
+        put(path, 'A')
+    end
+    table.sort(entries, function(a, b)
+        return a.path < b.path
+    end)
     return entries
 end
 
----Fold `git diff --numstat` counts (and binary markers) into entries.
----Rename lines use a `{old => new}` syntax we don't parse; those keep 0/0.
----@param entries redline.FileEntry[]
----@param lines string[]
-local function apply_numstat(entries, lines)
-    local by_path = {}
-    for _, e in ipairs(entries) do
-        by_path[e.path] = e
+local function buffer_files(root, entries)
+    local seen = {}
+    for _, entry in ipairs(entries) do
+        seen[entry.path] = true
     end
-    for _, line in ipairs(lines) do
-        local add, del, path = line:match('^(%S+)\t(%S+)\t(.+)$')
-        local entry = path and by_path[path]
-        if entry then
-            if add == '-' then
-                entry.binary = true
-            else
-                entry.additions = tonumber(add) or 0
-                entry.deletions = tonumber(del) or 0
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.bo[buf].modified and vim.bo[buf].buftype == '' then
+            local name = vim.api.nvim_buf_get_name(buf)
+            local path = native.relative(root, name)
+            if path and not seen[path] then
+                seen[path] = true
+                table.insert(
+                    entries,
+                    { path = path, status = vim.uv.fs_stat(name) and 'M' or 'A', additions = 0, deletions = 0 }
+                )
             end
         end
     end
+    table.sort(entries, function(a, b)
+        return a.path < b.path
+    end)
 end
 
----Build a Source that diffs the working tree against `base_rev`.
----@param kind 'worktree'|'branch'
----@param title string
----@param base_rev string commit-ish the LEFT side is read from
----@param root string absolute repo root
----@return redline.Source
-function M.local_source(kind, title, base_rev, root)
-    ---@type redline.Source
-    return {
-        kind = kind,
-        title = title,
-        can_submit = false,
-
-        list_files = function(cb)
-            local pending, entries, failed = 3, nil, false
-            local untracked_paths = nil
-            local numstat_lines = {}
-            local function finish()
-                pending = pending - 1
-                if pending > 0 then
-                    return
+-- With a pinned head, include author-only changes even if a reviewer restores
+-- the base content. Include additional reviewer-only paths as a separate layer.
+function M.local_source(kind, title, base, root, head)
+    local src = { kind = kind, title = title, can_submit = false, root = root, base_oid = base, head_oid = head }
+    local function listed(rev, tip, cb)
+        local tail = tip and { rev, tip, '--' } or { rev, '--' }
+        local jobs = {
+            vim.list_extend({ 'diff', '--name-status', '-z', '-M', '--no-ext-diff' }, tail),
+            vim.list_extend({ 'diff', '--numstat', '-z', '-M', '--no-ext-diff' }, tail),
+        }
+        if not tip then
+            jobs[3] = { 'ls-files', '-z', '--others', '--exclude-standard' }
+        end
+        local count, results, bad = #jobs, {}, false
+        for i, args in ipairs(jobs) do
+            git.raw(args, { cwd = root }, function(out)
+                count = count - 1
+                if out.code ~= 0 then
+                    bad = true
                 end
-                if failed then
+                results[i] = out.stdout or ''
+                if count == 0 then
+                    cb(not bad and M.parse_files(results[1], results[2], results[3] or '') or nil)
+                end
+            end)
+        end
+    end
+
+    function src.list_files(cb)
+        if not head then
+            listed(base, nil, function(entries)
+                if entries then
+                    buffer_files(root, entries)
+                end
+                cb(entries)
+            end)
+            return
+        end
+        listed(base, head, function(entries)
+            if not entries then
+                cb(nil)
+                return
+            end
+            listed(head, nil, function(edits)
+                if not edits then
                     cb(nil)
                     return
                 end
-                apply_numstat(entries, numstat_lines)
-                for _, path in ipairs(untracked_paths) do
-                    table.insert(entries, { path = path, status = 'A', additions = 0, deletions = 0 })
+                local seen = {}
+                for _, e in ipairs(entries) do
+                    seen[e.path] = true
                 end
-                table.sort(entries, function(a, b)
-                    return a.path < b.path
-                end)
+                for _, e in ipairs(edits) do
+                    if not seen[e.path] then
+                        e.reviewer_only = true
+                        table.insert(entries, e)
+                    end
+                end
+                buffer_files(root, entries)
                 cb(entries)
-            end
-            git.run({ 'diff', '--name-status', '-M', base_rev }, { cwd = root }, function(lines)
-                if lines then
-                    entries = parse_name_status(lines)
-                else
-                    failed = true
-                end
-                finish()
             end)
-            git.run({ 'diff', '--numstat', '-M', base_rev }, { cwd = root }, function(lines)
-                numstat_lines = lines or {}
-                finish()
-            end)
-            git.run({ 'ls-files', '--others', '--exclude-standard' }, { cwd = root }, function(lines)
-                untracked_paths = lines or {}
-                finish()
-            end)
-        end,
+        end)
+    end
 
-        get_content = function(entry, cb)
-            if entry.binary then
-                cb(nil, nil)
-                return
+    function src.get_content(entry, cb)
+        if entry.binary then
+            cb(nil, nil, nil)
+            return
+        end
+        local abs = native.path(root, entry.path)
+        local disk = nil
+        local stat = abs and vim.uv.fs_stat(abs)
+        if stat and stat.type == 'file' and stat.size <= 4 * 1024 * 1024 then
+            local ok, lines = pcall(vim.fn.readfile, abs)
+            if ok then
+                disk = lines
             end
-            local head = nil
-            if entry.status ~= 'D' then
-                local abs = root .. '/' .. entry.path
-                if vim.fn.filereadable(abs) == 1 then
-                    head = vim.fn.readfile(abs)
-                end
+        end
+        git.show(base, entry.old_path or entry.path, root, function(before)
+            if head then
+                git.show(head, entry.path, root, function(pinned)
+                    cb(before, disk, pinned)
+                end)
+            else
+                cb(before, disk)
             end
-            if entry.status == 'A' then
-                cb(nil, head)
-                return
-            end
-            git.show(base_rev, entry.old_path or entry.path, root, function(base)
-                cb(base, head)
-            end)
-        end,
-    }
+        end)
+    end
+    return src
 end
 
 return M
