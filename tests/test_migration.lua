@@ -16,22 +16,15 @@ describe('explicit migration', function()
         eq(nil, migration.translate(original, { 'a', 'b' }, { 'a', 'b' }, entry, nil, {}))
         local p = vim.tbl_extend('force', original, { reply_to = 'thread' })
         eq(nil, migration.translate(p, nil, nil, nil, nil, {}))
-        local reply = migration.translate(
-            p,
-            nil,
-            nil,
-            nil,
-            nil,
+        local reply = migration.translate(p, nil, nil, nil, nil, {
             {
-                {
-                    remote = { thread_id = 'thread' },
-                    viewer_can_reply = true,
-                    path = 'new.lua',
-                    line = 7,
-                    side = 'RIGHT',
-                },
-            }
-        )
+                remote = { thread_id = 'thread' },
+                viewer_can_reply = true,
+                path = 'new.lua',
+                line = 7,
+                side = 'RIGHT',
+            },
+        })
         eq(7, reply.line)
         eq('thread', reply.reply_to)
     end)
