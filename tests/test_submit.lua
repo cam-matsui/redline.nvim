@@ -145,7 +145,8 @@ end
 
 local function scenario(change, action)
     fixture(function(s, remote, f)
-        f.on_read = function(n)
+        f.on_read = function(n, opts)
+            assert(opts.history)
             if n == 2 and change then
                 change(remote, s)
             end
@@ -169,6 +170,7 @@ local function scenario(change, action)
             eq('submit', f.sent[1][1])
             eq({ pullRequestReviewId = 'pending-1', event = 'COMMENT', body = 'Summary' }, f.sent[1][2])
             eq(false, api.nvim_win_is_valid(win))
+            eq('pending-1', journal.read(s.writer.path).last_submission.id)
         else
             eq({}, f.sent)
             assert(#f.notices > 0, 'expected a preflight refusal')
@@ -381,6 +383,140 @@ describe('review submission', function()
         end)
     end)
 
+    it('does not create or submit a second bare approval, including after journal reload', function()
+        fixture(function(s, remote, f)
+            remote.author.login = 'author'
+            remote.review, remote.comments, s.writer.data.review = nil, {}, nil
+            f.queued = true
+            submit.start(s)
+            publish()
+            eq({}, f.sent, 'empty comment cannot be published')
+            press('gg')
+            assert(vim.fn.search('Approve', 'w') > 0)
+            press('<CR>')
+            publish()
+            eq('start', f.sent[1][1])
+            eq('submit', f.sent[2][1])
+            eq('created-1', f.sent[2][2].pullRequestReviewId)
+            eq('APPROVE', f.sent[2][2].event)
+            eq(2, #f.sent)
+            sync.writers[s.writer.path] = nil
+            sync.attach(s)
+            remote.last_submitted = nil -- GitHub history has not caught up yet.
+            submit.start(s)
+            assert(content():find('Your last review on this revision: Approved', 1, true))
+            press('j<CR>')
+            publish()
+            eq(2, #f.sent)
+            assert(f.notices[#f.notices]:find('already submitted', 1, true))
+            press('q')
+            remote.review = { id = 'created-1', state = 'PENDING', commit = { oid = 'head' } }
+            submit.start(s)
+            eq(nil, s.writer.submission)
+            assert(f.notices[#f.notices]:find('already submitted', 1, true))
+            eq(2, #f.sent)
+        end)
+    end)
+
+    it('suppresses duplicate feedback found on GitHub, but permits a new summary or new drafts', function()
+        fixture(function(s, remote, f)
+            remote.last_submitted = {
+                id = 'earlier',
+                state = 'COMMENTED',
+                body = 'Thanks',
+                viewerDidAuthor = true,
+                commit = { oid = 'head' },
+            }
+            remote.comments = {}
+            submit.start(s)
+            press('iThanks<Esc>')
+            publish()
+            eq({}, f.sent)
+            assert(f.notices[#f.notices]:find('already submitted', 1, true))
+            press('i again<Esc>')
+            publish()
+            eq('Thanks again', f.sent[1][2].body)
+            remote.review = { id = 'different', state = 'PENDING', commit = { oid = 'head' }, body = 'Thanks again' }
+            remote.comments = { id2 = { id = 'id2', body = 'New feedback' } }
+            submit.start(s)
+            publish()
+            eq('different', f.sent[2][2].pullRequestReviewId)
+            eq(2, #f.sent)
+        end)
+    end)
+
+    it('prefers a confirmed local receipt to lagging history but honors a later dismissal', function()
+        fixture(function(s, remote, f)
+            remote.author.login = 'author'
+            local old =
+                { id = 'old', state = 'COMMENTED', body = 'Earlier', viewerDidAuthor = true, commit = { oid = 'head' } }
+            remote.last_submitted = old
+            submit.start(s)
+            press('j<CR>')
+            publish()
+            local sent = remote.last_submitted
+            eq('APPROVED', sent.state)
+            remote.last_submitted = old
+            submit.start(s)
+            press('j<CR>')
+            publish()
+            eq(1, #f.sent)
+            press('q')
+            remote.last_submitted = sent
+            sent.state = 'DISMISSED'
+            submit.start(s)
+            press('j<CR>')
+            publish()
+            eq('start', f.sent[2][1])
+            eq('APPROVE', f.sent[3][2].event)
+        end)
+    end)
+
+    it('allows approvals on new commits and after a dismissal', function()
+        for _, prior in ipairs({ { 'old', 'APPROVED' }, { 'head', 'DISMISSED' } }) do
+            fixture(function(s, remote, f)
+                remote.author.login = 'author'
+                remote.comments = {}
+                remote.last_submitted = {
+                    id = 'previous',
+                    state = prior[2],
+                    body = '',
+                    viewerDidAuthor = true,
+                    commit = { oid = prior[1] },
+                }
+                submit.start(s)
+                press('j<CR>')
+                publish()
+                eq('APPROVE', f.sent[1][2].event)
+            end)
+        end
+    end)
+
+    it('rejects a review published from another client during preview or queue delay', function()
+        for _, read in ipairs({ 2, 3 }) do
+            fixture(function(s, remote, f)
+                f.queued = true
+                f.on_read = function(n)
+                    if n == read then
+                        remote.last_submitted = {
+                            id = 'other',
+                            state = 'COMMENTED',
+                            body = 'sent',
+                            viewerDidAuthor = true,
+                            commit = { oid = 'head' },
+                        }
+                    end
+                end
+                submit.start(s)
+                publish()
+                eq(read, f.reads)
+                eq({}, f.sent)
+                eq(nil, s.writer.data.in_flight)
+                assert(f.notices[#f.notices]:find('changed', 1, true))
+            end)
+        end
+    end)
+
     it('recovers a lost response by exact ID and ends the request instead of opening a new review', function()
         fixture(function(s, remote, f)
             f.unknown = 'submit'
@@ -396,6 +532,7 @@ describe('review submission', function()
                 return not s.writer.submission
             end, 10))
             eq('pending-1', f.verified)
+            eq('pending-1', journal.read(s.writer.path).last_submission.id)
             eq(nil, s.writer.data.in_flight)
             eq(1, #f.sent)
             assert(f.notices[#f.notices]:find('no second review', 1, true))
@@ -416,6 +553,7 @@ describe('review submission', function()
             end, 10))
             eq('pending-1', f.verified)
             eq('pending-1', journal.read(s.writer.path).in_flight.id)
+            eq(nil, s.writer.data.last_submission)
             eq(1, #f.sent)
         end)
     end)

@@ -86,6 +86,8 @@ Open **`<leader>rs`** or `:Review submit` to review everything in one window. It
 - Press `i` to write the summary. `Esc` returns to the form. To change a pending comment, press `e` on it and `Ctrl-s` to save just that draft.
 - **Press `Enter` on `[ Publish review · … ]` to publish.** Selecting a verdict or editing text never publishes. Use `q` to close the form without publishing.
 
+Redline rechecks the pending review before sending. Repeated submit commands reuse the open form, and an identical verdict and summary on the same commit are blocked when there are no new drafts. A new summary, different verdict, or new pending comments can be submitted as a follow-up. If the response is lost, Redline checks that review’s exact GitHub ID instead of sending it again.
+
 Use `<leader>re` on a commented line. If several comments or replies are editable, Redline asks which one to edit. You can also press `e` on an editable comment in a discussion or pending review preview. Confirm with `Ctrl-s`. Editing a pending comment does not publish it. To change the code in an automatically generated suggestion, edit and save the source file; the comment editor changes its explanation only.
 
 An unchanged suggestion keeps its ID. A new body updates that ID. When ranges move, merge, or split, Redline checks the replacements on GitHub before removing superseded drafts. You may see both versions while the operation is in progress; submission waits for reconciliation.

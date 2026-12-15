@@ -74,6 +74,18 @@ function M.attach(s)
                 end
             end
         end
+        local receipt = data and data.last_submission
+        if
+            receipt ~= nil
+            and (
+                type(receipt) ~= 'table'
+                or type(receipt.id) ~= 'string'
+                or type(receipt.state) ~= 'string'
+                or type(receipt.digest) ~= 'string'
+            )
+        then
+            data, err = nil, 'Invalid submission receipt; inspect before continuing: ' .. path
+        end
         w = {
             data = data or { version = 1, wanted = {}, owned = {}, saved = {}, blocked = {}, submitted = {} },
             pr = s.pr,
@@ -136,8 +148,14 @@ function M.fence(w, state)
     if state.state ~= 'OPEN' then
         return 'PR is no longer open · sync paused'
     end
-    if w.data.viewer and state.viewer.id ~= w.data.viewer then
+    if
+        (w.data.viewer and state.viewer.id ~= w.data.viewer)
+        or (state.last_submitted and state.last_submitted.viewerDidAuthor == false)
+    then
         return 'GitHub account changed · sync paused'
+    end
+    if state.review and w.data.last_submission and state.review.id == w.data.last_submission.id then
+        return 'This review was already submitted · refresh GitHub before continuing'
     end
     if state.review and not same_commit(state.review, w.pr.head_oid) then
         return 'Existing pending review targets a different revision'
@@ -766,7 +784,22 @@ function M.status(s)
     return lines
 end
 
+-- Persist a receipt, not another copy of the review text. A lost response
+-- verified by exact review ID must leave the same guard as a direct success.
+function M.summary_digest(body)
+    return vim.fn.sha256(vim.trim((body or ''):gsub('\r\n', '\n')))
+end
+
 function M.mark_submitted(w, batch)
+    local op = w.data.in_flight
+    if op and op.action == 'submit' then
+        w.data.last_submission = {
+            id = op.id,
+            previous_id = op.previous_id,
+            state = M.verdict_states[op.event],
+            digest = M.summary_digest(op.body),
+        }
+    end
     for key, p in pairs(batch or w.data.wanted) do
         if vim.deep_equal(p, w.data.wanted[key]) then
             w.data.wanted[key] = nil

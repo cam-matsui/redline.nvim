@@ -4,6 +4,7 @@ local api = vim.api
 local overview = require('redline.ui.overview')
 local M = {}
 local labels = { COMMENT = 'Comment', APPROVE = 'Approve', REQUEST_CHANGES = 'Request changes' }
+local verdicts = { COMMENTED = 'Commented', APPROVED = 'Approved', CHANGES_REQUESTED = 'Requested changes' }
 local help = ' Tab Move · Enter Select · i Summary · e Edit · q Close '
 
 local function lines(text)
@@ -32,6 +33,9 @@ local function render(s, view, width)
         meta = meta .. (' · %d local-only file%s excluded'):format(#excluded, #excluded == 1 and '' or 's')
     end
     b.line(meta, 'Comment')
+    if view.previous then
+        b.line('Your last review on this revision: ' .. view.previous, 'DiagnosticWarn')
+    end
     overview.section(b, 'Verdict', width)
     local events = { 'COMMENT' }
     if not state.author or state.viewer.login ~= state.author.login then
@@ -137,13 +141,13 @@ function M.open(s)
             { footer = require('redline.ui.util').truncate(text, api.nvim_win_get_width(win)) }
         )
     end
-    function view.show(state)
+    function view.show(state, previous)
         footer(help)
         local initial = not view.state
         if initial then
             view.body = state.review and state.review.body or ''
         end
-        view.state, view.status = state, nil
+        view.state, view.previous, view.status = state, verdicts[previous], nil
         draw()
         if initial then
             jump(model.stops[1])
