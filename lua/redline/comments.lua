@@ -95,6 +95,7 @@ local function compose(ctx, first, last, file, suggestion)
         title = title,
         initial = seed,
         cursor = seed and { 2, 0 },
+        anchor = not file and { win = vim.api.nvim_get_current_win(), buf = ctx.buf, line = first, last = last } or nil,
         on_confirm = function(lines)
             local body = table.concat(lines, '\n')
             if vim.trim(body) == '' then
@@ -197,6 +198,17 @@ local function label(c)
     )
 end
 
+local function discussion_anchor(s, c)
+    local win = vim.api.nvim_get_current_win()
+    local ctx = session.context(s, win)
+    if ctx and ctx.path == c.path and ctx.side == c.side then
+        local first, last = session.display(s, c)
+        if first then
+            return { win = win, buf = ctx.buf, line = first, last = last, decorations = true }
+        end
+    end
+end
+
 -- Read the exact ID after taking the mutation queue slot. GitHub has no
 -- comment compare-and-swap: a lost response is never grounds to retry.
 local function update_remote(s, c, body, done)
@@ -288,6 +300,7 @@ function M.edit(c, s, done, compose)
     local open = compose or require('redline.ui.input').open
     open({
         title = title,
+        anchor = not compose and discussion_anchor(s, snapshot) or nil,
         initial = vim.split(starting, '\n', { plain = true }),
         on_confirm = function(lines)
             if s.closed then
@@ -423,6 +436,7 @@ function M.reply(c, s)
         return
     end
     require('redline.ui.input').open({
+        anchor = discussion_anchor(s, c),
         title = c.remote and (' Reply to @' .. c.remote.author .. ' ') or ' Reply to discussion ',
         on_confirm = function(lines)
             local body = table.concat(lines, '\n')
