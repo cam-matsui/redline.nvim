@@ -71,6 +71,8 @@ MAPPINGS                                                    *redline-mappings*
 
 The file panel supports Enter, h/l, / (path filter), v (viewed), d (drafts),
 u (unresolved), m (CODEOWNERS), a (clear filters), ? (help), and q (hide).
+The panel footer shows active shortcuts without scrolling with the file list.
+It shows GitHub actions for PRs or Markdown export for local reviews.
 The bracket shortcuts are scoped to review panes and skip existing mappings.
 Set keymaps.brackets to false to disable them. Native ]c / [c still work in
 split view. Existing <Plug>(Review*) targets remain available.

@@ -532,7 +532,7 @@ function M.panel(s, ensure)
     local l = s.layout
     if valid(l.panel_win) then
         if not ensure and api.nvim_get_current_win() == l.panel_win then
-            api.nvim_win_close(l.panel_win, false)
+            require('redline.ui.panel_footer').hide(s)
         elseif not ensure then
             api.nvim_set_current_win(l.panel_win)
         end
@@ -541,6 +541,7 @@ function M.panel(s, ensure)
     if not valid(l.right_win) then
         return
     end
+    require('redline.ui.panel_footer').close(s)
     api.nvim_win_call(l.right_win, function()
         local p = config.get().panel
         local width = math.max(12, math.min(p.width, math.floor(vim.o.columns / 3)))
@@ -655,10 +656,12 @@ function M.toggle(s)
     end
     pair(s)
     M.draw(s)
+    require('redline.ui.panel_footer').render(s)
 end
 
 function M.close(s, tab_gone)
     require('redline.navigation').update(s)
+    require('redline.ui.panel_footer').close(s)
     local l = s.layout or {}
     if s.group then
         pcall(api.nvim_del_augroup_by_id, s.group)

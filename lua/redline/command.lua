@@ -295,18 +295,19 @@ local mapping = {
     { 'PrevChange', 'prev-change' },
 }
 
-function M.help()
-    local s = session().current
-    local wins = s and s.layout.right_win
-    local lines = { 'Active review shortcuts', '' }
+local motion_keys = { NextFile = ']f', PrevFile = '[f', NextChange = ']c', PrevChange = '[c' }
+
+function M.active_shortcuts(win)
+    local maps = {}
     local function collect()
-        local maps = {}
         local function add(m)
             local plug = (m.rhs or ''):match('^<Plug>%(Review(%w+)%)$')
             if plug and not m.lhs:match('^<Plug>') and vim.fn.maparg(m.lhs, 'n') == m.rhs then
+                local key = m.lhs:gsub('^<Space>', 'Space '):gsub('^ ', 'Space ')
                 maps[plug] = maps[plug] or {}
-                local key = m.lhs:gsub('^ ', 'Space ')
-                table.insert(maps[plug], key)
+                if not vim.tbl_contains(maps[plug], key) then
+                    table.insert(maps[plug], key)
+                end
             end
         end
         for _, m in ipairs(vim.api.nvim_get_keymap('n')) do
@@ -315,29 +316,37 @@ function M.help()
         for _, m in ipairs(vim.api.nvim_buf_get_keymap(0, 'n')) do
             add(m)
         end
-        for _, spec in ipairs(mapping) do
-            local label, sub = spec[1], spec[2]
-            local keys = maps[label] or {}
-            if spec[1] == 'NextFile' or spec[1] == 'PrevFile' or spec[1] == 'NextChange' or spec[1] == 'PrevChange' then
-                local lhs = ({ NextFile = ']f', PrevFile = '[f', NextChange = ']c', PrevChange = '[c' })[label]
-                local map = vim.fn.maparg(lhs, 'n', false, true)
-                if
-                    map.desc == 'Redline: ' .. label or (sub:find('change', 1, true) and vim.wo.diff and not next(map))
-                then
-                    table.insert(keys, 1, lhs)
-                end
-            end
-            if s and not s.pr and vim.tbl_contains({ 'browse', 'submit', 'sync' }, sub) then
-                -- These commands only make sense for GitHub reviews.
-            else
-                lines[#lines + 1] = ('%-22s :Review %s'):format(#keys > 0 and table.concat(keys, ' / ') or '—', sub)
+        for _, keys in pairs(maps) do
+            table.sort(keys, function(a, b)
+                return #a < #b or #a == #b and a < b
+            end)
+        end
+        for action, lhs in pairs(motion_keys) do
+            local map = vim.fn.maparg(lhs, 'n', false, true)
+            if map.desc == 'Redline: ' .. action or (lhs:sub(2) == 'c' and vim.wo.diff and not next(map)) then
+                maps[action] = maps[action] or {}
+                table.insert(maps[action], 1, lhs)
             end
         end
     end
-    if wins and vim.api.nvim_win_is_valid(wins) then
-        vim.api.nvim_win_call(wins, collect)
+    if win and vim.api.nvim_win_is_valid(win) then
+        vim.api.nvim_win_call(win, collect)
     else
         collect()
+    end
+    return maps
+end
+
+function M.help()
+    local s = session().current
+    local maps = M.active_shortcuts(s and s.layout.right_win)
+    local lines = { 'Active review shortcuts', '' }
+    for _, spec in ipairs(mapping) do
+        local label, sub = spec[1], spec[2]
+        local keys = maps[label] or {}
+        if not (s and not s.pr and vim.tbl_contains({ 'browse', 'submit', 'sync' }, sub)) then
+            lines[#lines + 1] = ('%-22s :Review %s'):format(#keys > 0 and table.concat(keys, ' / ') or '—', sub)
+        end
     end
     require('redline.ui.overview').show(lines, {}, ' Redline · shortcuts ')
 end
@@ -400,10 +409,10 @@ function M.apply_panel_keymaps(buf)
     if not require('redline.config').get().keymaps.enabled then
         return
     end
-    local function map(lhs, fn)
-        vim.keymap.set('n', lhs, fn, { buffer = buf, silent = true, nowait = true })
+    local function map(lhs, action, fn)
+        vim.keymap.set('n', lhs, fn, { buffer = buf, silent = true, nowait = true, desc = 'Redline panel: ' .. action })
     end
-    map('<CR>', function()
+    map('<CR>', 'Open', function()
         local s = session().current
         if not s then
             return
@@ -413,17 +422,20 @@ function M.apply_panel_keymaps(buf)
             session().goto_file(index)
         end
     end)
-    map('q', function()
-        vim.cmd.close()
+    map('q', 'Hide', function()
+        local s = session().current
+        if s then
+            require('redline.ui.panel_footer').hide(s)
+        end
     end)
-    map('P', subcommands.overview)
-    map('R', subcommands.refresh)
-    map('m', subcommands.mine)
+    map('P', 'Overview', subcommands.overview)
+    map('R', 'Refresh', subcommands.refresh)
+    map('m', 'Owned', subcommands.mine)
     if require('redline.config').get().keymaps.brackets then
         vim.api.nvim_buf_call(buf, function()
-            for key, name in pairs({ [']f'] = 'next-file', ['[f'] = 'prev-file' }) do
-                if vim.fn.maparg(key, 'n') == '' then
-                    map(key, subcommands[name])
+            for _, spec in ipairs({ { '[f', 'PrevFile', 'prev-file' }, { ']f', 'NextFile', 'next-file' } }) do
+                if vim.fn.maparg(spec[1], 'n') == '' then
+                    map(spec[1], spec[2], subcommands[spec[3]])
                 end
             end
         end)

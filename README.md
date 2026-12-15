@@ -76,6 +76,8 @@ In the file panel: `<Enter>` opens a file or toggles a directory, `h`/`l` collap
 
 In split view, the original pane uses red, the updated pane uses green, and unchanged code keeps your theme. Set `diff = { style = 'native' }` to use your theme's native diff highlighting, or `diff = { word_highlight = false }` to omit the stronger changed-text backgrounds. If another native diff is active in the review tab, Redline shows its inline view rather than joining that comparison.
 
+The changed-files sidebar keeps a shortcut legend below the scrolling file list. It uses your active mappings and shows GitHub actions for PRs or Markdown export for local reviews. Use the help shortcut for the full list when the sidebar is small.
+
 ## GitHub drafts and updates
 
 Use `<leader>re` on a commented line. If several comments or replies are editable, Redline asks which one to edit. You can also press `e` on an editable comment in a discussion or pending review preview. Confirm with `Ctrl-s`. Editing a pending comment does not publish it. To change the code in an automatically generated suggestion, edit and save the source file; the comment editor changes its explanation only.

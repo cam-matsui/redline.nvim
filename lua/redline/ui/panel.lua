@@ -1,5 +1,6 @@
 local api = vim.api
 local util = require('redline.ui.util')
+local footer = require('redline.ui.panel_footer')
 local M = {}
 local ns = api.nvim_create_namespace('redline.panel')
 for name, link in pairs({
@@ -19,12 +20,13 @@ function M.setup(s)
     local wo = vim.wo[l.panel_win]
     wo.number, wo.relativenumber, wo.signcolumn, wo.foldcolumn = false, false, 'no', '0'
     wo.cursorline, wo.wrap, wo.winbar = true, false, ''
+    footer.watch(s)
     if not require('redline.config').get().keymaps.enabled then
         return
     end
     require('redline.command').apply_panel_keymaps(l.panel_buf)
-    local function map(lhs, fn)
-        vim.keymap.set('n', lhs, fn, { buffer = l.panel_buf, silent = true })
+    local function map(lhs, action, fn)
+        vim.keymap.set('n', lhs, fn, { buffer = l.panel_buf, silent = true, desc = 'Redline panel: ' .. action })
     end
     local function collapse(case)
         local row = s.panel_rows and s.panel_rows[api.nvim_win_get_cursor(l.panel_win)[1]]
@@ -34,13 +36,13 @@ function M.setup(s)
             M.render(s)
         end
     end
-    map('h', function()
+    map('h', 'Collapse', function()
         collapse(true)
     end)
-    map('l', function()
+    map('l', 'Expand', function()
         collapse(false)
     end)
-    map('/', function()
+    map('/', 'Filter', function()
         vim.ui.input({ prompt = 'Filter review paths: ', default = s.filter_path or '' }, function(value)
             if value then
                 s.filter_path = value
@@ -48,7 +50,7 @@ function M.setup(s)
             end
         end)
     end)
-    map('v', function()
+    map('v', 'Viewed', function()
         local i = M.file_at(s, api.nvim_win_get_cursor(l.panel_win)[1])
         if not i then
             return
@@ -58,15 +60,15 @@ function M.setup(s)
         s.viewed[path] = not s.viewed[path]
         M.render(s)
     end)
-    map('u', function()
+    map('u', 'Unresolved', function()
         s.only_unresolved = not s.only_unresolved
         M.render(s)
     end)
-    map('d', function()
+    map('d', 'Drafts', function()
         s.only_drafts = not s.only_drafts
         M.render(s)
     end)
-    map('?', function()
+    map('?', 'Help', function()
         local lines = {
             'Enter  Open file or toggle folder     h / l  Collapse / expand',
             '/  Search paths     m  CODEOWNERS     u  Unresolved',
@@ -76,7 +78,7 @@ function M.setup(s)
         }
         require('redline.ui.overview').show(lines, {}, ' Changed files · keys ')
     end)
-    map('a', function()
+    map('a', 'Clear', function()
         s.filter_path, s.filter_owned, s.only_unresolved, s.only_drafts = nil, false, false, false
         M.render(s)
     end)
@@ -134,8 +136,7 @@ function M.render(s)
         util.truncate(' ' .. s.source.title, width),
         util.truncate((' %d/%d viewed · +%d −%d'):format(viewed, visible, added, removed), width),
         util.truncate(
-            ' ? keys'
-                .. (s.only_drafts and '  • drafts' or '')
+            (s.only_drafts and '  • drafts' or '')
                 .. (s.only_unresolved and '  ◇ open' or '')
                 .. (s.filter_owned and '  mine' or '')
                 .. (s.filter_path and s.filter_path ~= '' and '  /' .. s.filter_path or ''),
@@ -201,6 +202,7 @@ function M.render(s)
     api.nvim_win_call(win, function()
         vim.fn.winrestview(view)
     end)
+    footer.render(s)
 end
 
 return M
