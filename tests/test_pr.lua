@@ -8,9 +8,9 @@ describe('pr argument parsing', function()
     end)
 
     it('parses full PR URLs', function()
-        eq({ 42, 'neovim', 'neovim' }, { pr.parse('https://github.com/neovim/neovim/pull/42') })
-        eq({ 7, 'o', 'r.nvim' }, { pr.parse('github.com/o/r.nvim/pull/7') })
-        eq({ 9, 'o', 'r' }, { pr.parse('https://github.com/o/r/pull/9/files') })
+        eq({ 42, 'neovim', 'neovim', 'github.com' }, { pr.parse('https://github.com/neovim/neovim/pull/42') })
+        eq({ 7, 'o', 'r.nvim', 'github.com' }, { pr.parse('github.com/o/r.nvim/pull/7') })
+        eq({ 9, 'o', 'r', 'github.com' }, { pr.parse('https://github.com/o/r/pull/9/files') })
     end)
 
     it('rejects garbage', function()

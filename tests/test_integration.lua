@@ -41,14 +41,9 @@ describe('worktree review (integration)', function()
         require('redline.source.worktree').create(dir, function(src)
             session_mod.start(src, dir)
         end)
-        -- redline_path is set by show_file, so this waits for the first file
-        -- to actually be on screen (file_index alone is set before content loads).
         wait_for(function()
             local s = session_mod.current
-            return s ~= nil
-                and s.layout.right_buf ~= nil
-                and vim.api.nvim_buf_is_valid(s.layout.right_buf)
-                and vim.b[s.layout.right_buf].redline_path == 'gone.txt'
+            return s and s.shown and s.shown.entry.path == 'gone.txt'
         end, 'session to open')
 
         local s = session_mod.current
@@ -71,18 +66,30 @@ describe('worktree review (integration)', function()
         wait_for(function()
             return shown
         end, 'keep.txt to render')
-        eq({ 'line 1', 'line 2', 'line 3' }, vim.api.nvim_buf_get_lines(s.layout.left_buf, 0, -1, false))
+        eq('inline', s.mode)
+        eq({ 'line 1', 'line 2', 'line 3' }, s.shown.base)
         eq(
             { 'line 1', 'line 2 changed', 'line 3', 'line 4' },
             vim.api.nvim_buf_get_lines(s.layout.right_buf, 0, -1, false)
         )
-        eq('RIGHT', vim.b[s.layout.right_buf].redline_side)
-        eq('keep.txt', vim.b[s.layout.right_buf].redline_path)
+        local native = vim.api.nvim_buf_get_name(s.layout.right_buf)
+        eq((vim.uv.fs_realpath(dir) or dir) .. '/keep.txt', native)
+        eq('', vim.bo[s.layout.right_buf].buftype)
+        local api = vim.api
+        local edit_buf = s.layout.right_buf
+        api.nvim_buf_set_lines(edit_buf, 1, 2, false, { 'edited normally' })
+        local layout = require('redline.render.split')
+        layout.toggle(s)
+        eq(edit_buf, s.layout.right_buf)
+        layout.toggle(s)
+        eq(edit_buf, s.layout.right_buf)
+        vim.cmd.undo()
+        eq('line 2 changed', api.nvim_buf_get_lines(edit_buf, 1, 2, false)[1])
 
         -- Panel shows the title, a summary line, a blank, then one line per file.
         local panel = vim.api.nvim_buf_get_lines(s.layout.panel_buf, 0, -1, false)
         eq(' worktree vs HEAD', panel[1])
-        assert(panel[2]:find('3 files', 1, true), 'summary line shows file count')
+        assert(panel[2]:find('0/3 viewed', 1, true), 'summary line shows file count')
         eq(3 + #s.files, #panel)
 
         -- A comment on the RIGHT side lands in the export.
@@ -115,5 +122,44 @@ describe('worktree review (integration)', function()
 
         session_mod.stop()
         eq(nil, session_mod.current)
+    end)
+
+    it('reuses an existing modified normal buffer without leaking virtual lines into the original tab', function()
+        local dir = make_repo()
+        local previous = vim.fn.getcwd()
+        vim.cmd.cd(vim.fn.fnameescape(dir))
+        vim.cmd.edit('keep.txt')
+        local original_tab = vim.api.nvim_get_current_tabpage()
+        local existing = vim.api.nvim_get_current_buf()
+        vim.api.nvim_buf_set_lines(existing, 0, 1, false, { 'unsaved source' })
+        local tick = vim.api.nvim_buf_get_changedtick(existing)
+        require('redline.source.worktree').create(dir, function(src)
+            session_mod.start(src, dir)
+        end)
+        wait_for(function()
+            local s = session_mod.current
+            return s and s.shown
+        end, 'worktree review')
+        local s = session_mod.current
+        local shown
+        session_mod.goto_file(2, function()
+            shown = true
+        end)
+        wait_for(function()
+            return shown
+        end, 'reused buffer')
+        eq(existing, s.layout.right_buf)
+        eq(tick, vim.api.nvim_buf_get_changedtick(existing))
+        eq('unsaved source', vim.api.nvim_buf_get_lines(existing, 0, 1, false)[1])
+        eq(true, vim.bo[existing].modified)
+        local ns = vim.api.nvim_get_namespaces()['redline.inline']
+        eq({}, vim.api.nvim_buf_get_extmarks(existing, ns, 0, -1, {}))
+        session_mod.stop()
+        eq(original_tab, vim.api.nvim_get_current_tabpage())
+        eq(existing, vim.api.nvim_get_current_buf())
+        eq(true, vim.bo[existing].modified)
+        vim.api.nvim_buf_delete(existing, { force = true })
+        vim.cmd.cd(vim.fn.fnameescape(previous))
+        vim.fn.delete(dir, 'rf')
     end)
 end)

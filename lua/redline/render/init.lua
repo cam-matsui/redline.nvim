@@ -11,6 +11,7 @@
 local M = {}
 
 M.renderers = {
+    inline = 'redline.render.split',
     split = 'redline.render.split',
 }
 

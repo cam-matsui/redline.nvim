@@ -1,123 +1,91 @@
----Review session lifecycle. One session at a time; `M.current` is the
----singleton. All UI redraws funnel through `M.redraw()` so renderers stay
----swappable.
-
 local config = require('redline.config')
+local native = require('redline.native')
+local coord = require('redline.coordinates')
+local M = { tabs = {}, opening = {} }
 
-local M = {}
-
----@class redline.FileEntry
----@field path string repo-relative path (new path for renames)
----@field status string git status letter: A M D R (untracked files are A)
----@field old_path string|nil original path for renames
----@field additions integer
----@field deletions integer
----@field binary boolean|nil
-
----@class redline.PrInfo
----@field number integer
----@field title string
----@field owner string
----@field repo string
----@field base_oid string
----@field head_oid string
----@field url string
----@field author string|nil PR author's login (own PRs only allow COMMENT reviews)
----@field patches table<string, string> per-file unified diff text from the files endpoint
-
----@class redline.Session
----@field source redline.Source
----@field root string|nil absolute repo root; nil for a PR reviewed outside a clone
----@field files redline.FileEntry[]
----@field file_index integer 0 until the first file is shown
----@field comments redline.Comment[]
----@field next_comment_id integer
----@field layout table renderer-owned windows/buffers
----@field pr redline.PrInfo|nil set for PR sessions
----@field owned table<string, true>|nil paths the viewer owns via CODEOWNERS (nil = unknown / no CODEOWNERS)
----@field filter_owned boolean show only owned files in the panel
----@field head_snapshots table<string, string[]> RIGHT-side lines as last shown, for comment remapping
-
----@type redline.Session|nil
-M.current = nil
+setmetatable(M, {
+    __index = function(_, key)
+        if key == 'current' then
+            return M.tabs[vim.api.nvim_get_current_tabpage()]
+        end
+    end,
+})
 
 local function renderer()
     return require('redline.render').get(config.get().view)
 end
 
----True if the viewer owns at least one of the session's current files.
----@param session redline.Session
-local function owns_any(session)
-    if not session.owned then
-        return false
+function M.context(s, win)
+    s, win = s or M.current, win or vim.api.nvim_get_current_win()
+    if not s or not vim.api.nvim_win_is_valid(win) then
+        return nil
     end
-    for _, entry in ipairs(session.files) do
-        if session.owned[entry.path] then
-            return true
-        end
+    local v = s.views and s.views[win]
+    local buf = vim.api.nvim_win_get_buf(win)
+    if v and v.buf == buf then
+        return { session = s, buf = buf, side = v.side, path = v.path }
     end
-    return false
+    local path = native.relative(s.root, vim.api.nvim_buf_get_name(buf))
+    if path then
+        return { session = s, buf = buf, side = 'RIGHT', path = path }
+    end
 end
 
----(Re)compute CODEOWNERS ownership for the current file list, if the source
----supports it. Disables an owned-files filter that no longer selects anything.
----@param session redline.Session
-local function compute_owned(session)
-    if not session.source.owned then
+local function compute_owned(s)
+    if not s.source.owned then
         return
     end
-    local paths = vim.tbl_map(function(f)
-        return f.path
-    end, session.files)
-    session.source.owned(paths, function(owned)
-        if M.current ~= session then
+    s.source.owned(
+        vim.tbl_map(function(f)
+            return f.path
+        end, s.files),
+        function(owned)
+            if s.closed then
+                return
+            end
+            s.owned = owned
+            M.redraw(s)
+        end
+    )
+end
+
+local function threads(s)
+    if not s.source or not s.source.threads then
+        return
+    end
+    s.thread_generation = (s.thread_generation or 0) + 1
+    local generation = s.thread_generation
+    s.source.threads(function(remote)
+        if s.closed or s.thread_generation ~= generation or not remote then
             return
         end
-        session.owned = owned
-        if session.filter_owned and not owns_any(session) then
-            session.filter_owned = false
+        local comments = vim.tbl_filter(function(c)
+            return not c.remote
+        end, s.comments)
+        local known = {}
+        for _, c in ipairs(comments) do
+            if c.remote_id then
+                known[c.remote_id] = true
+            end
         end
-        M.redraw()
+        for _, c in ipairs(remote) do
+            if not (c.remote and known[c.remote.node_id]) then
+                comments[#comments + 1] = c
+            end
+        end
+        s.comments = comments
+        M.redraw(s)
     end)
 end
 
----Count comments that would be lost if the session were discarded.
----@param session redline.Session
-local function draft_count(session)
-    local n = 0
-    for _, c in ipairs(session.comments) do
-        if c.state == 'draft' then
-            n = n + 1
-        end
+function M.start(source, root, opts)
+    opts = opts or {}
+    local origin = vim.api.nvim_get_current_tabpage()
+    local old = M.opening[origin]
+    if old then
+        old.closed = true
     end
-    return n
-end
-
----Start a review session. Replaces any existing session (prompting if it has
----draft comments).
----@param source redline.Source
----@param root string
-function M.start(source, root)
-    if M.current then
-        local drafts = draft_count(M.current)
-        if drafts > 0 then
-            local choice = vim.fn.confirm(
-                ('Discard %d draft comment%s from the open review?'):format(drafts, drafts == 1 and '' or 's'),
-                '&Discard\n&Cancel',
-                2
-            )
-            if choice ~= 1 then
-                return
-            end
-        end
-        M.stop()
-    end
-
-    -- Fresh review: re-resolve the gh identity in case the account changed.
-    require('redline.gh').reset_cache()
-
-    ---@type redline.Session
-    local session = {
+    local s = {
         source = source,
         root = root,
         pr = source.pr,
@@ -126,196 +94,234 @@ function M.start(source, root)
         comments = {},
         next_comment_id = 1,
         layout = {},
-        owned = nil,
-        filter_owned = false,
         head_snapshots = {},
+        view_generation = 0,
+        reload_generation = 0,
+        opts = opts,
     }
-    M.current = session
-
+    M.opening[origin] = s
     source.list_files(function(files)
-        if M.current ~= session then
-            return -- session was replaced while listing
-        end
-        if not files or #files == 0 then
-            vim.notify('redline: nothing to review (' .. source.title .. ')', vim.log.levels.INFO)
-            M.current = nil
+        if s.closed or M.opening[origin] ~= s then
             return
         end
-        session.files = files
-        renderer().open(session)
-        M.goto_file(1)
-        compute_owned(session)
-        if source.threads then
-            source.threads(function(remote_comments)
-                if M.current ~= session or not remote_comments then
+        M.opening[origin] = nil
+        if not files then
+            vim.notify('redline: could not list changes', vim.log.levels.ERROR)
+            return
+        end
+        s.files = files
+        renderer().open(s)
+        M.tabs[s.layout.tabpage] = s
+        if s.pr then
+            local sync = require('redline.sync')
+            sync.attach(s)
+            sync.refresh(s, function(state)
+                if s.writer.error or s.closed then
                     return
                 end
-                vim.list_extend(session.comments, remote_comments)
-                M.redraw()
+                if state.review and s.writer.status == nil then
+                    sync.redraw(s.writer, 'Pending GitHub review found')
+                end
             end)
         end
-    end)
-end
-
----End the session and tear down its UI. Safe to call twice (window/tab
----close autocmds re-enter here).
-function M.stop()
-    local session = M.current
-    if not session then
-        return
-    end
-    M.current = nil
-    renderer().close(session)
-end
-
----Show files[i] in the diff view. Wraps around at both ends.
----@param i integer
----@param cb? fun() called once the file is on screen
-function M.goto_file(i, cb)
-    local session = M.current
-    if not session or #session.files == 0 then
-        return
-    end
-    i = ((i - 1) % #session.files) + 1
-    session.file_index = i
-    local entry = session.files[i]
-    session.source.get_content(entry, function(base, head)
-        if M.current ~= session or session.file_index ~= i then
-            return -- user moved on while content was loading
+        local ready = opts.on_loaded and function()
+            opts.on_loaded(s)
+        end or nil
+        if #files > 0 then
+            M.goto_file(1, ready, s)
+        elseif ready then
+            ready()
         end
-        session.head_snapshots[entry.path] = head and vim.deepcopy(head) or nil
-        renderer().show_file(session, entry, base, head)
-        M.redraw()
+        M.redraw(s)
+        compute_owned(s)
+        threads(s)
+    end)
+    return s
+end
+
+function M.stop(s, tab_gone)
+    s = s or M.current
+    if not s or s.closed then
+        return
+    end
+    s.closed = true
+    if s.layout.tabpage then
+        M.tabs[s.layout.tabpage] = nil
+    end
+    renderer().close(s, tab_gone)
+end
+
+function M.goto_file(i, cb, s, focus, reuse)
+    s = s or M.current
+    if not s or #s.files == 0 then
+        return
+    end
+    i = ((i - 1) % #s.files) + 1
+    s.file_index = i
+    s.view_generation = s.view_generation + 1
+    local generation = s.view_generation
+    local e = s.files[i]
+    s.source.get_content(e, function(base, head, pinned)
+        if s.closed or generation ~= s.view_generation then
+            return
+        end
+        if
+            reuse
+            and (
+                not vim.api.nvim_win_is_valid(s.layout.right_win)
+                or vim.api.nvim_win_get_buf(s.layout.right_win) ~= reuse
+            )
+        then
+            return
+        end
+        s.head_snapshots[e.path] = head
+        renderer().show_file(s, e, base, head, pinned, focus ~= false, reuse)
+        M.redraw(s)
         if cb then
             cb()
         end
     end)
 end
 
----Absolute indices into `session.files` currently shown in the panel. When
----the owned-files filter is on, only files the viewer owns are visible (but if
----that would hide everything, the filter is treated as inactive so the panel
----is never empty).
----@param session redline.Session
----@return integer[]
-local function visible_list(session)
+function M.visible_indices(s)
     local out = {}
-    local filtering = session.filter_owned and session.owned ~= nil
-    for i, entry in ipairs(session.files) do
-        if not filtering or session.owned[entry.path] then
-            table.insert(out, i)
+    for i, e in ipairs(s.files) do
+        if not s.filter_owned or not s.owned or s.owned[e.path] then
+            out[#out + 1] = i
         end
     end
     if #out == 0 then
-        -- Never present an empty panel; fall back to showing everything.
-        for i = 1, #session.files do
+        for i = 1, #s.files do
             out[i] = i
         end
     end
     return out
 end
-M.visible_indices = visible_list
 
----Move to the next/prev file within the currently visible (filtered) set.
----@param delta 1|-1
-local function step_file(delta)
-    local session = M.current
-    if not session then
+local function step(delta)
+    local s = M.current
+    if not s then
         return
     end
-    local vis = visible_list(session)
-    local pos = 1
-    for k, idx in ipairs(vis) do
-        if idx == session.file_index then
-            pos = k
+    local visible = M.visible_indices(s)
+    if #visible == 0 then
+        return
+    end
+    local current = 1
+    for i, index in ipairs(visible) do
+        if index == s.file_index then
+            current = i
             break
         end
     end
-    local next_pos = ((pos - 1 + delta) % #vis) + 1
-    M.goto_file(vis[next_pos])
+    M.goto_file(visible[(current - 1 + delta) % #visible + 1])
 end
-
 function M.next_file()
-    step_file(1)
+    step(1)
 end
-
 function M.prev_file()
-    step_file(-1)
+    step(-1)
 end
 
----Turn the owned-files filter on/off (`nil` toggles). Jumps to the first
----visible file if the current one is filtered out.
----@param on boolean|nil
 function M.set_filter_owned(on)
-    local session = M.current
-    if not session then
+    local s = M.current
+    if not s then
         return
     end
-    if session.owned == nil then
-        vim.notify('redline: no CODEOWNERS ownership info for this review', vim.log.levels.INFO)
+    if not s.owned then
+        vim.notify('redline: no CODEOWNERS information')
         return
     end
     if on == nil then
-        on = not session.filter_owned
+        on = not s.filter_owned
     end
-    if on and not owns_any(session) then
-        vim.notify('redline: you own none of these files', vim.log.levels.INFO)
-        return
-    end
-    session.filter_owned = on
-    local vis = visible_list(session)
-    if not vim.list_contains(vis, session.file_index) then
-        M.goto_file(vis[1])
-    else
-        M.redraw()
-    end
+    s.filter_owned = on
+    M.redraw(s)
 end
 
----Re-read the source: file list, current file content, and comment anchors
----(comments whose lines changed underneath them are remapped or flagged
----outdated). Use after the working tree changed mid-review.
-function M.refresh()
-    local session = M.current
-    if not session then
-        return
-    end
-    session.source.list_files(function(files)
-        if M.current ~= session then
+function M.reload_files(s)
+    s.reload_generation = s.reload_generation + 1
+    local generation = s.reload_generation
+    s.source.list_files(function(files)
+        if s.closed or generation ~= s.reload_generation or not files then
             return
         end
-        if not files or #files == 0 then
-            vim.notify('redline: nothing left to review', vim.log.levels.INFO)
-            M.stop()
-            return
+        local ctx = M.context(s, s.layout.right_win)
+        local path = s.shown and s.shown.entry.path
+        s.files = files
+        if not s.pr then
+            require('redline.comments').remap(s, function()
+                if not s.closed then
+                    M.redraw(s)
+                end
+            end)
         end
-        local current_path = session.files[session.file_index] and session.files[session.file_index].path
-        session.files = files
-        compute_owned(session) -- file set may have changed; refresh ownership
-        require('redline.comments').remap(session, function()
-            if M.current ~= session then
-                return
-            end
-            local index = 1
-            for idx, entry in ipairs(files) do
-                if entry.path == current_path then
-                    index = idx
+        if path then
+            -- A disk refresh does not pull the user out of an exploration file.
+            for i, e in ipairs(files) do
+                if e.path == path then
+                    s.file_index = i
+                    if ctx and ctx.path == path then
+                        M.goto_file(i, nil, s, false)
+                    end
                     break
                 end
             end
-            M.goto_file(index)
-        end)
+        elseif #files > 0 then
+            M.goto_file(1, nil, s, false)
+        end
+        M.redraw(s)
     end)
 end
 
----Redraw everything derived from session state (panel, comment marks,
----threads) without re-reading file contents.
-function M.redraw()
-    local session = M.current
-    if not session then
+function M.reload_threads(s)
+    if s and not s.closed then
+        threads(s)
+    end
+end
+
+function M.refresh(s)
+    s = s or M.current
+    if not s then
         return
     end
-    require('redline.ui.panel').render(session)
-    require('redline.comments').decorate(session)
+    if s.pr then
+        require('redline.sync').refresh(s, function()
+            threads(s)
+        end)
+    else
+        for _, w in ipairs(vim.api.nvim_tabpage_list_wins(s.layout.tabpage)) do
+            local b = vim.api.nvim_win_get_buf(w)
+            if vim.bo[b].buftype == '' and not vim.bo[b].modified then
+                pcall(vim.cmd.checktime, tostring(b))
+            end
+        end
+        M.reload_files(s)
+    end
+end
+
+function M.redraw(s)
+    s = s or M.current
+    if not s or s.closed then
+        return
+    end
+    require('redline.ui.panel').render(s)
+    renderer().draw(s)
+end
+
+-- Map a canonical GitHub anchor without changing it. Rewritten ranges remain
+-- available in the discussions list, but are never clamped onto nearby code.
+function M.display(s, c)
+    if c.subject_type == 'FILE' then
+        return nil
+    end
+    if c.state == 'outdated' or c.is_outdated then
+        return nil
+    end
+    if s.pr and c.side == 'RIGHT' and s.shown and s.shown.entry.path == c.path then
+        return coord.range(s.shown.edits or {}, c.start_line or c.line, c.line)
+    end
+    return c.start_line or c.line, c.line
 end
 
 return M

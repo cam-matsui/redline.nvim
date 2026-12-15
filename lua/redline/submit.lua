@@ -1,225 +1,238 @@
----PR review submission: validate draft comments against the PR's diff
----hunks, POST one atomic review, then send thread replies (which GitHub's
----review endpoint does not accept).
-
-local gh = require('redline.gh')
-local hunks = require('redline.hunks')
-
+local github = require('redline.github')
+local sync = require('redline.sync')
 local M = {}
 
-local EVENTS = {
-    { label = 'Comment', event = 'COMMENT' },
-    { label = 'Approve', event = 'APPROVE' },
-    { label = 'Request changes', event = 'REQUEST_CHANGES' },
-}
-
----Split drafts into review comments and thread replies, flagging comments
----GitHub would reject (outside any diff hunk → the whole POST 422s).
----@param session redline.Session
----@return redline.Comment[] comments, redline.Comment[] replies, redline.Comment[] violations
-local function classify(session)
-    local comments, replies, violations = {}, {}, {}
-    for _, c in ipairs(session.comments) do
-        if not c.remote and c.state ~= 'submitted' then
-            if c.reply_to then
-                table.insert(replies, c)
-            else
-                local patch = session.pr.patches[c.path]
-                -- No patch text (very large or binary file): submit
-                -- optimistically rather than block the review.
-                if patch and not hunks.comment_in_hunks(c, hunks.ranges(patch)) then
-                    table.insert(violations, c)
-                else
-                    table.insert(comments, c)
-                end
+local function unsaved(s)
+    local native = require('redline.native')
+    for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+        if vim.bo[buf].modified and vim.bo[buf].buftype == '' then
+            local path = native.relative(s.root, vim.api.nvim_buf_get_name(buf))
+            if path then
+                return path
             end
         end
     end
-    return comments, replies, violations
 end
 
----@param c redline.Comment
----@return table GitHub review-comment payload
-local function payload_of(c)
-    local p = { path = c.path, body = c.body, line = c.line, side = c.side }
-    if c.start_line then
-        p.start_line = c.start_line
-        p.start_side = c.start_side or c.side
+local function blocked(s, state)
+    local w = s.writer
+    return (unsaved(s) and ('Save or undo unsaved changes in ' .. unsaved(s)))
+        or sync.fence(w, state)
+        or ((w.data.pause or next(w.data.conflicts) or next(w.data.transforms)) and 'Resolve pending changes with :Review status')
+        or (w.data.in_flight and 'A GitHub mutation has an uncertain outcome')
+        or (next(w.data.saved) and 'A newer save is not synced')
+        or w.error
+        or (require('redline.reconcile').plan(w.data, state).kind ~= 'NO_ACTION' and 'Drafts changed; run :Review sync')
+end
+
+local function fingerprint(state)
+    local keys = vim.tbl_keys(state.comments)
+    table.sort(keys)
+    local fields = { state.review and state.review.id or '', state.review and state.review.body or '' }
+    for _, id in ipairs(keys) do
+        local c = state.comments[id]
+        vim.list_extend(fields, { id, c.body, c.updatedAt or '' })
     end
-    return p
+    return vim.fn.sha256(vim.json.encode(fields))
 end
 
----@param session redline.Session
----@param replies redline.Comment[]
----@param done fun(failed: integer)
-local function send_replies(session, replies, done)
-    local pr = session.pr
-    local failed = 0
-    local function step(i)
-        local c = replies[i]
-        if not c then
-            done(failed)
+local function report(message)
+    vim.notify('redline: ' .. tostring(message), vim.log.levels.WARN)
+end
+
+local function post(s, state, event, body)
+    local w = s.writer
+    local function submit(review)
+        w.data.review = review.id
+        w.data.viewer = state.viewer.id
+        w.data.in_flight = { action = 'submit', id = review.id, body = body, event = event }
+        if not sync.persist(w) then
+            w.busy = false
             return
         end
-        gh.post(
-            ('repos/%s/%s/pulls/%d/comments'):format(pr.owner, pr.repo, pr.number),
-            { body = c.body, in_reply_to = c.reply_to },
-            { cwd = session.root },
-            function(data, err)
-                if data then
-                    c.state = 'submitted'
-                else
-                    failed = failed + 1
-                    vim.notify(
-                        ('redline: reply on %s:%d failed:\n%s'):format(c.path, c.line, err or ''),
-                        vim.log.levels.ERROR
-                    )
+        github.mutate(
+            s.pr,
+            'submit',
+            { pullRequestReviewId = review.id, event = event, body = body },
+            function(result, err, unknown)
+                w.busy = false
+                if not result or result.state == 'PENDING' or result.id ~= review.id then
+                    if not unknown and not result then
+                        w.data.in_flight = nil
+                        sync.persist(w)
+                    end
+                    sync.redraw(w, err or 'Submission not confirmed; verify on GitHub', true)
+                    return
                 end
-                step(i + 1)
+                sync.mark_submitted(w)
+                sync.redraw(w, 'Review submitted')
+                require('redline.session').reload_threads(s)
             end
         )
     end
-    step(1)
-end
-
----@param session redline.Session
----@param event string APPROVE | REQUEST_CHANGES | COMMENT
----@param body string review summary (may be empty)
----@param comments redline.Comment[]
----@param replies redline.Comment[]
-local function post_review(session, event, body, comments, replies)
-    local pr = session.pr
-    local review = {
-        commit_id = pr.head_oid,
-        event = event,
-        body = body,
-    }
-    -- Omit the key entirely when empty: an empty Lua table would encode as a
-    -- JSON object ({}), and GitHub rejects anything but an array here.
-    if #comments > 0 then
-        review.comments = vim.tbl_map(payload_of, comments)
+    if state.review then
+        submit(state.review)
+        return
     end
-    gh.post(
-        ('repos/%s/%s/pulls/%d/reviews'):format(pr.owner, pr.repo, pr.number),
-        review,
-        { cwd = session.root },
-        function(data, err)
-            if not data then
-                vim.notify('redline: review submission failed:\n' .. (err or ''), vim.log.levels.ERROR)
+    w.data.viewer = state.viewer.id
+    w.data.in_flight = { action = 'start' }
+    if not sync.persist(w) then
+        w.busy = false
+        return
+    end
+    github.mutate(
+        s.pr,
+        'start',
+        { pullRequestId = s.pr.node_id, commitOID = s.pr.head_oid },
+        function(review, err, unknown)
+            if
+                not review
+                or review.state ~= 'PENDING'
+                or type(review.commit) ~= 'table'
+                or review.commit.oid ~= s.pr.head_oid
+            then
+                w.busy = false
+                if not unknown and not review then
+                    w.data.in_flight = nil
+                    sync.persist(w)
+                end
+                report(err or 'Pending review not confirmed at the reviewed commit')
                 return
             end
-            for _, c in ipairs(comments) do
-                c.state = 'submitted'
+            if next(w.data.saved) or unsaved(s) then
+                w.busy = false
+                w.data.review, w.data.in_flight = review.id, nil
+                sync.persist(w)
+                sync.retry(s)
+                report('A file changed; reopen the submission preview')
+                return
             end
-            send_replies(session, replies, function(failed)
-                require('redline.session').redraw()
-                local msg = ('redline: review submitted (%s, %d comment%s) — %s'):format(
-                    event,
-                    #comments,
-                    #comments == 1 and '' or 's',
-                    pr.url
-                )
-                if failed > 0 then
-                    msg = msg .. ('\n%d thread repl%s failed'):format(failed, failed == 1 and 'y' or 'ies')
-                end
-                vim.notify(msg, failed > 0 and vim.log.levels.WARN or vim.log.levels.INFO)
-            end)
+            submit(review)
         end
     )
 end
 
----Interactive submit flow for the current PR session.
----@param session redline.Session
-function M.start(session)
-    local comments, replies, violations = classify(session)
-
-    if #violations > 0 then
-        local names = vim.tbl_map(function(c)
-            return ('  %s:%d'):format(c.path, c.line)
-        end, violations)
-        local choice = vim.fn.confirm(
-            ('%d comment%s target lines outside the PR diff (GitHub rejects these):\n%s'):format(
-                #violations,
-                #violations == 1 and '' or 's',
-                table.concat(names, '\n')
-            ),
-            '&Skip them\n&Abort',
-            2
-        )
-        if choice ~= 1 then
+local function decide(s, state)
+    local w = s.writer
+    local options = { 'COMMENT' }
+    if not state.author or state.viewer.login ~= state.author.login then
+        vim.list_extend(options, { 'APPROVE', 'REQUEST_CHANGES' })
+    end
+    vim.ui.select(options, { prompt = 'Review verdict' }, function(event)
+        if not event or s.closed then
             return
         end
-    end
-
-    if #comments == 0 and #replies == 0 then
-        local ok = vim.fn.confirm('No draft comments — submit a review without comments?', '&Yes\n&No', 2)
-        if ok ~= 1 then
-            return
-        end
-    end
-
-    -- GitHub hard-rejects APPROVE/REQUEST_CHANGES on your own PR (422);
-    -- don't offer verdicts that cannot succeed.
-    gh.viewer(function(login)
-        local events = EVENTS
-        if login and session.pr.author == login then
-            events = { EVENTS[1] } -- COMMENT only
-            vim.notify('redline: this is your own PR — GitHub only allows Comment reviews on it', vim.log.levels.INFO)
-        end
-        M.pick_event(session, events, comments, replies)
+        local initial = state.review and state.review.body or ''
+        require('redline.ui.input').open({
+            title = ' Review summary · <C-s> to confirm ',
+            initial = vim.split(initial, '\n', { plain = true }),
+            on_confirm = function(lines)
+                local body = table.concat(lines, '\n')
+                if event ~= 'APPROVE' and vim.trim(body) == '' and not next(state.comments) then
+                    report('Enter a review summary when there are no comments')
+                    return
+                end
+                if w.busy or w.scheduled then
+                    report('Synchronization changed; reopen the preview')
+                    return
+                end
+                if
+                    vim.fn.confirm(
+                        ('Publish %s with %d pending comments?'):format(event, vim.tbl_count(state.comments)),
+                        '&Publish\n&Cancel',
+                        2
+                    ) ~= 1
+                then
+                    return
+                end
+                w.busy = true
+                require('redline.git').resolve(s.root, 'HEAD', function(oid)
+                    if oid ~= s.pr.head_oid then
+                        w.busy = false
+                        report('Workspace HEAD changed')
+                        return
+                    end
+                    github.pending(s.pr, function(now, err)
+                        if not now or s.closed then
+                            w.busy = false
+                            if err then
+                                report(err)
+                            end
+                            return
+                        end
+                        local problem = blocked(s, now)
+                        if problem or now.viewer.id ~= state.viewer.id or fingerprint(now) ~= fingerprint(state) then
+                            w.busy = false
+                            report(problem or 'Pending review changed; reopen the preview')
+                            return
+                        end
+                        post(s, now, event, body)
+                    end)
+                end)
+            end,
+        })
     end)
 end
 
----@param session redline.Session
----@param events table
----@param comments redline.Comment[]
----@param replies redline.Comment[]
-function M.pick_event(session, events, comments, replies)
-    vim.ui.select(events, {
-        prompt = 'Submit review',
-        format_item = function(e)
-            return e.label
-        end,
-    }, function(choice)
-        if not choice then
+function M.start(s)
+    if not s or not s.pr then
+        return
+    end
+    if s.writer and s.writer.data.pause then
+        report('Resolve the pending conflict with :Review status')
+        return
+    end
+    local path = unsaved(s)
+    if path then
+        report('Save or undo unsaved changes in ' .. path)
+        return
+    end
+    sync.retry(s, function(ok, err)
+        if not ok or s.closed then
+            if err then
+                report(err)
+            end
             return
         end
-        require('redline.ui.input').open({
-            title = ' review summary (optional) ',
-            on_confirm = function(lines)
-                local body = table.concat(lines, '\n'):gsub('%s+$', '')
-                -- A COMMENT review with no body and no inline comments is
-                -- rejected by GitHub; when the session only holds thread
-                -- replies, send those directly instead of wrapping them in
-                -- an (invalid) empty review.
-                if choice.event == 'REQUEST_CHANGES' and body == '' and #comments == 0 then
-                    vim.notify(
-                        'redline: GitHub requires a summary or inline comments to request changes',
-                        vim.log.levels.WARN
-                    )
-                    return
+        github.pending(s.pr, function(state, error)
+            if not state or s.closed then
+                if error then
+                    report(error)
                 end
-                if #comments == 0 and body == '' and choice.event == 'COMMENT' then
-                    if #replies == 0 then
-                        vim.notify('redline: nothing to submit', vim.log.levels.WARN)
-                        return
-                    end
-                    send_replies(session, replies, function(failed)
-                        require('redline.session').redraw()
-                        vim.notify(
-                            ('redline: %d thread repl%s sent%s'):format(
-                                #replies - failed,
-                                (#replies - failed) == 1 and 'y' or 'ies',
-                                failed > 0 and (', %d failed'):format(failed) or ''
-                            ),
-                            failed > 0 and vim.log.levels.WARN or vim.log.levels.INFO
-                        )
-                    end)
-                    return
+                return
+            end
+            local problem = blocked(s, state)
+            if problem then
+                report(problem)
+                return
+            end
+            local lines = {
+                ('%d pending GitHub comments · %s'):format(vim.tbl_count(state.comments), s.pr.head_oid:sub(1, 8)),
+                '',
+            }
+            local ordered = vim.tbl_values(state.comments)
+            table.sort(ordered, function(a, b)
+                return (a.path or '') .. a.id < (b.path or '') .. b.id
+            end)
+            for _, c in ipairs(ordered) do
+                lines[#lines + 1] = ('%s:%s'):format(c.path or 'Review', c.line ~= vim.NIL and c.line or 'file')
+                vim.list_extend(lines, vim.split(c.body, '\n', { plain = true }))
+                lines[#lines + 1] = ''
+            end
+            if next(s.writer.data.blocked) then
+                lines[#lines + 1] = 'Local-only changes (not included):'
+                for file, reason in pairs(s.writer.data.blocked) do
+                    lines[#lines + 1] = file .. ': ' .. reason
                 end
-                post_review(session, choice.event, body, comments, replies)
-            end,
-        })
+            end
+            local _, win = require('redline.ui.overview').show(lines, {}, ' Pending review · <Enter> continues ')
+            if win then
+                vim.keymap.set('n', '<CR>', function()
+                    vim.api.nvim_win_close(win, false)
+                    decide(s, state)
+                end, { buffer = vim.api.nvim_win_get_buf(win), nowait = true })
+            end
+        end)
     end)
 end
 

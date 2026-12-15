@@ -29,8 +29,18 @@ vim.api.nvim_set_hl(0, 'RedlineCardSuggest', { link = 'DiffAdd', default = true 
 vim.api.nvim_set_hl(0, 'RedlineCardOutdated', { link = 'DiagnosticVirtualTextWarn', default = true })
 
 function M.toggle()
-    M.collapsed = not M.collapsed
-    require('redline.session').redraw()
+    local s = require('redline.session').current
+    if not s then
+        return
+    end
+    local c = require('redline.comments').at_cursor()
+    if not c then
+        return
+    end
+    s.expanded = s.expanded or {}
+    local key = M._thread_key(c)
+    s.expanded[key] = not s.expanded[key]
+    require('redline.session').redraw(s)
 end
 
 local MIN_W, MAX_W = 34, 74
@@ -88,9 +98,9 @@ end
 ---@return string
 local function thread_key(c)
     if c.remote then
-        return 'r' .. (c.remote.in_reply_to or c.remote.gh_id)
-    elseif c.reply_to then
-        return 'r' .. c.reply_to
+        return 'r' .. tostring(c.remote.thread_id or c.remote.in_reply_to or c.remote.gh_id or c.remote.node_id)
+    elseif c.pending_thread or c.reply_to then
+        return 'r' .. tostring(c.pending_thread or c.reply_to)
     end
     return 'd' .. c.id
 end
@@ -110,7 +120,7 @@ local function thread_order(a, b)
         if a.remote.created_at ~= b.remote.created_at then
             return a.remote.created_at < b.remote.created_at -- ISO 8601 sorts lexically
         end
-        return a.remote.gh_id < b.remote.gh_id
+        return tostring(a.remote.gh_id or a.remote.node_id) < tostring(b.remote.gh_id or b.remote.node_id)
     end
     return a.id < b.id
 end
@@ -157,7 +167,9 @@ local function comment_header(c, is_root)
         table.insert(header, { ' · outdated', 'RedlineCardOutdated' })
     end
     if is_root then
-        local loc = c.start_line and ('L%d-%d'):format(c.start_line, c.line) or ('L%d'):format(c.line)
+        local loc = not c.line and 'file'
+            or c.start_line and ('L%d-%d'):format(c.start_line, c.line)
+            or ('L%d'):format(c.line)
         table.insert(header, { ' · ' .. loc, 'RedlineCardMeta' })
     end
     if c.remote and ago(c.remote.created_at) then
@@ -218,66 +230,57 @@ local function thread_card(comments, width)
 end
 
 ---@param session redline.Session
-function M.decorate(session)
-    local entry = session.files[session.file_index]
-    local layout = session.layout
-    if not entry or not (layout.left_buf and vim.api.nvim_buf_is_valid(layout.left_buf)) then
-        return
+function M.marks(session, side, buf, win)
+    local shown = session.shown
+    if not shown then
+        return {}
     end
-
-    local bufs = { LEFT = layout.left_buf, RIGHT = layout.right_buf }
-    local wins = { LEFT = layout.left_win, RIGHT = layout.right_win }
-    for _, buf in pairs(bufs) do
-        vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    end
-
-    -- Group this file's comments into threads, preserving first-seen order for
-    -- stable placement when several threads share a line.
     local threads, order = {}, {}
     for _, c in ipairs(session.comments) do
-        if c.path == entry.path then
-            local key = c.side .. '\0' .. thread_key(c)
-            local t = threads[key]
-            if not t then
-                t = { side = c.side, list = {} }
-                threads[key] = t
-                table.insert(order, key)
+        if c.path == shown.entry.path and c.side == side then
+            local key = thread_key(c)
+            if not threads[key] then
+                threads[key] = {}
+                order[#order + 1] = key
             end
-            table.insert(t.list, c)
+            table.insert(threads[key], c)
         end
     end
-
-    local sign = config.get().signs.comment
+    local marks = {}
+    local width = math.min(MAX_W, vim.api.nvim_win_get_width(win) - 2)
     for _, key in ipairs(order) do
-        local t = threads[key]
-        table.sort(t.list, thread_order)
-        local buf = bufs[t.side]
-        local win = wins[t.side]
-        local last = vim.api.nvim_buf_line_count(buf)
-
-        -- Sign + subtle line highlight over every line any comment covers, so
-        -- a block comment's extent is visible.
-        for _, c in ipairs(t.list) do
-            local sign_hl = c.remote and 'RedlineSign' or 'RedlineSignDraft'
-            for l = math.min(c.start_line or c.line, last), math.min(c.line, last) do
-                vim.api.nvim_buf_set_extmark(buf, ns, l - 1, 0, {
-                    sign_text = sign,
-                    sign_hl_group = sign_hl,
-                    line_hl_group = 'RedlineCommentRange',
-                })
+        local list = threads[key]
+        table.sort(list, thread_order)
+        local root = list[1]
+        local _, line = require('redline.session').display(session, root)
+        if line and line >= 1 and line <= vim.api.nvim_buf_line_count(buf) then
+            local label = root.is_resolved and 'resolved'
+                or root.state == 'pending' and 'pending on GitHub'
+                or root.remote and '@' .. root.remote.author
+                or 'draft'
+            local summary = config.get().signs.comment .. ' ' .. label .. ' · ' .. (root.body:match('[^\n]+') or '')
+            if #list > 1 then
+                summary = summary .. (' · %d replies'):format(#list - 1)
             end
-        end
-
-        if not M.collapsed then
-            -- Anchor the whole thread beneath the root (oldest) comment's line.
-            local anchor = math.min(t.list[1].line, last) - 1
-            local win_w = (win and vim.api.nvim_win_is_valid(win)) and vim.api.nvim_win_get_width(win) or 80
-            local width = math.max(MIN_W, math.min(MAX_W, win_w - 2))
-            vim.api.nvim_buf_set_extmark(buf, ns, anchor, 0, {
-                virt_lines = thread_card(t.list, width),
-            })
+            local hl_name = root.remote and 'RedlineSign' or 'RedlineSignDraft'
+            local mark = { row = line - 1 }
+            if session.expanded and session.expanded[key] and width >= MIN_W then
+                mark.virtual = { virt_lines = thread_card(list, width) }
+                mark.fallback = { summary, hl_name }
+            else
+                mark.overlay = {
+                    virt_text = { { '  ' .. util.truncate(summary, math.max(5, width)), hl_name } },
+                    virt_text_pos = 'eol',
+                }
+            end
+            marks[#marks + 1] = mark
         end
     end
+    return marks
+end
+
+function M.decorate(session)
+    require('redline.render.split').draw(session)
 end
 
 ---Number of virtual lines currently rendered for the thread anchored at

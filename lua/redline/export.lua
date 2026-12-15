@@ -41,7 +41,7 @@ function M.render(session)
             table.insert(lines, ('## `%s`'):format(c.path))
             table.insert(lines, '')
         end
-        local loc = c.start_line and ('%d-%d'):format(c.start_line, c.line) or tostring(c.line)
+        local loc = c.start_line and c.line and ('%d-%d'):format(c.start_line, c.line) or tostring(c.line or 'file')
         table.insert(lines, ('### `%s:%s` (%s)'):format(c.path, loc, c.side))
         if c.state == 'outdated' then
             table.insert(lines, '> outdated: the code under this comment has changed')

@@ -1,127 +1,205 @@
----File-list side panel. Rendered entirely from session state; `render()` is
----cheap and called on every redraw.
-
+local api = vim.api
+local util = require('redline.ui.util')
 local M = {}
-
-local ns = vim.api.nvim_create_namespace('redline.panel')
-
-vim.api.nvim_set_hl(0, 'RedlineTitle', { link = 'Title', default = true })
-vim.api.nvim_set_hl(0, 'RedlineAdd', { link = 'Added', default = true })
-vim.api.nvim_set_hl(0, 'RedlineDelete', { link = 'Removed', default = true })
-vim.api.nvim_set_hl(0, 'RedlineChange', { link = 'Changed', default = true })
-vim.api.nvim_set_hl(0, 'RedlineComment', { link = 'DiagnosticInfo', default = true })
-vim.api.nvim_set_hl(0, 'RedlinePanelMeta', { link = 'Comment', default = true })
-vim.api.nvim_set_hl(0, 'RedlinePanelDir', { link = 'Comment', default = true })
-
-local status_hl = { A = 'RedlineAdd', D = 'RedlineDelete', M = 'RedlineChange', R = 'RedlineChange' }
-
----One-time buffer/window options and keymaps for the panel.
----@param session redline.Session
-function M.setup(session)
-    local layout = session.layout
-    pcall(vim.api.nvim_buf_set_name, layout.panel_buf, 'redline://panel')
-    vim.bo[layout.panel_buf].modifiable = false
-    vim.b[layout.panel_buf].redline_panel = true
-
-    local wo = vim.wo[layout.panel_win]
-    wo.number = false
-    wo.relativenumber = false
-    wo.signcolumn = 'no'
-    wo.foldcolumn = '0'
-    wo.cursorline = true
-    wo.wrap = false
-    wo.winbar = ''
-
-    require('redline.command').apply_panel_keymaps(layout.panel_buf)
+local ns = api.nvim_create_namespace('redline.panel')
+for name, link in pairs({
+    Title = 'Title',
+    PanelDir = 'Directory',
+    PanelMeta = 'Comment',
+    PanelActive = 'CursorLine',
+    PanelStatus = 'Special',
+}) do
+    api.nvim_set_hl(0, 'Redline' .. name, { link = link, default = true })
 end
 
----Line number in the panel where the file list starts (after title, summary,
----and a blank line).
-local HEADER_LINES = 3
-
----@param session redline.Session
----@param lnum integer 1-based cursor line in the panel
----@return integer|nil absolute index into session.files
-function M.file_at(session, lnum)
-    local row = lnum - HEADER_LINES
-    local visible = require('redline.session').visible_indices(session)
-    return visible[row]
+function M.setup(s)
+    local l = s.layout
+    vim.bo[l.panel_buf].modifiable = false
+    vim.b[l.panel_buf].redline_panel = true
+    local wo = vim.wo[l.panel_win]
+    wo.number, wo.relativenumber, wo.signcolumn, wo.foldcolumn = false, false, 'no', '0'
+    wo.cursorline, wo.wrap, wo.winbar = true, false, ''
+    require('redline.command').apply_panel_keymaps(l.panel_buf)
+    local function map(lhs, fn)
+        vim.keymap.set('n', lhs, fn, { buffer = l.panel_buf, silent = true })
+    end
+    local function collapse(case)
+        local row = s.panel_rows and s.panel_rows[api.nvim_win_get_cursor(l.panel_win)[1]]
+        if row and row.dir then
+            s.folds = s.folds or {}
+            s.folds[row.dir] = case
+            M.render(s)
+        end
+    end
+    map('h', function()
+        collapse(true)
+    end)
+    map('l', function()
+        collapse(false)
+    end)
+    map('/', function()
+        vim.ui.input({ prompt = 'Filter review paths: ', default = s.filter_path or '' }, function(value)
+            if value then
+                s.filter_path = value
+                M.render(s)
+            end
+        end)
+    end)
+    map('v', function()
+        local i = M.file_at(s, api.nvim_win_get_cursor(l.panel_win)[1])
+        if not i then
+            return
+        end
+        s.viewed = s.viewed or {}
+        local path = s.files[i].path
+        s.viewed[path] = not s.viewed[path]
+        M.render(s)
+    end)
+    map('u', function()
+        s.only_unresolved = not s.only_unresolved
+        M.render(s)
+    end)
+    map('d', function()
+        s.only_drafts = not s.only_drafts
+        M.render(s)
+    end)
+    map('a', function()
+        s.filter_path, s.filter_owned, s.only_unresolved, s.only_drafts = nil, false, false, false
+        M.render(s)
+    end)
 end
 
----@param session redline.Session
-function M.render(session)
-    local buf = session.layout.panel_buf
-    if not (buf and vim.api.nvim_buf_is_valid(buf)) then
+function M.file_at(s, lnum)
+    local row = s.panel_rows and s.panel_rows[lnum]
+    if not row then
         return
     end
+    if row.dir then
+        s.folds = s.folds or {}
+        s.folds[row.dir] = not s.folds[row.dir]
+        M.render(s)
+        return
+    end
+    return row.index
+end
 
-    local draft_counts = {}
-    for _, c in ipairs(session.comments) do
-        if c.state ~= 'submitted' then
-            draft_counts[c.path] = (draft_counts[c.path] or 0) + 1
+local function tree()
+    return { groups = {}, files = {} }
+end
+
+function M.render(s)
+    local buf, win = s.layout.panel_buf, s.layout.panel_win
+    if not buf or not api.nvim_buf_is_valid(buf) or not win or not api.nvim_win_is_valid(win) then
+        return
+    end
+    local width = math.max(1, api.nvim_win_get_width(win) - 1)
+    local active = s.shown and s.shown.entry.path
+    local view = api.nvim_win_call(win, vim.fn.winsaveview)
+    local counts, seen_threads = {}, {}
+    for _, c in ipairs(s.comments) do
+        local count = counts[c.path] or { draft = 0, unresolved = 0 }
+        local id = c.remote and c.remote.thread_id
+        if id and not c.is_resolved and not c.is_outdated and not seen_threads[id] then
+            count.unresolved = count.unresolved + 1
+            seen_threads[id] = true
+        end
+        if c.state == 'draft' or c.state == 'pending' then
+            count.draft = count.draft + 1
+        end
+        counts[c.path] = count
+    end
+    local root = tree()
+    local added, removed, viewed, visible = 0, 0, 0, 0
+    for _, i in ipairs(require('redline.session').visible_indices(s)) do
+        local e = s.files[i]
+        local t, prefix, label = root, '', nil
+        local count = counts[e.path]
+        if
+            (not s.filter_path or e.path:lower():find(s.filter_path:lower(), 1, true))
+            and (not s.only_unresolved or count and count.unresolved > 0)
+            and (not s.only_drafts or count and count.draft > 0)
+        then
+            for part in e.path:gmatch('[^/]+') do
+                if label then
+                    prefix = prefix .. label .. '/'
+                    t.groups[label] = t.groups[label] or tree()
+                    t = t.groups[label]
+                    t.dir = prefix
+                end
+                label = part
+            end
+            t.files[#t.files + 1] = { index = i, label = label or e.path }
+            added, removed = added + e.additions, removed + e.deletions
+            visible = visible + 1
+            if s.viewed and s.viewed[e.path] then
+                viewed = viewed + 1
+            end
         end
     end
-
-    local visible = require('redline.session').visible_indices(session)
-
-    -- Summary of what's shown: file count and total diffstat.
-    local total_add, total_del = 0, 0
-    for _, i in ipairs(visible) do
-        total_add = total_add + (session.files[i].additions or 0)
-        total_del = total_del + (session.files[i].deletions or 0)
+    local lines = {
+        util.truncate(' ' .. s.source.title, width),
+        util.truncate((' %d/%d viewed · +%d −%d'):format(viewed, visible, added, removed), width),
+        '',
+    }
+    local rowmap, styles = {}, { [1] = 'RedlineTitle', [2] = 'RedlinePanelMeta' }
+    local function emit(text, row, hl)
+        lines[#lines + 1] = util.truncate(text:gsub('[\r\n\t]', ' '), width)
+        rowmap[#lines], styles[#lines] = row, hl
     end
-    local summary = (' %d file%s'):format(#visible, #visible == 1 and '' or 's')
-    if session.filter_owned and session.owned then
-        summary = summary .. ' owned by you'
-    end
-    if total_add > 0 or total_del > 0 then
-        summary = summary .. ('  ·  +%d −%d'):format(total_add, total_del)
-    end
-
-    local lines = { ' ' .. session.source.title, summary, '' }
-    for _, i in ipairs(visible) do
-        local entry = session.files[i]
-        local marker = (i == session.file_index) and '▸' or ' '
-        local counts = ''
-        if entry.additions > 0 or entry.deletions > 0 then
-            counts = (' +%d -%d'):format(entry.additions, entry.deletions)
+    local function visit(t, indent)
+        local groups = vim.tbl_keys(t.groups)
+        table.sort(groups)
+        for _, name in ipairs(groups) do
+            local group = t.groups[name]
+            while #group.files == 0 and vim.tbl_count(group.groups) == 1 and not (s.folds and s.folds[group.dir]) do
+                local child = next(group.groups)
+                name, group = name .. '/' .. child, group.groups[child]
+            end
+            local closed = s.folds and s.folds[group.dir]
+            emit(indent .. (closed and '▸ ' or '▾ ') .. name .. '/', { dir = group.dir }, 'RedlinePanelDir')
+            if not closed then
+                visit(group, indent .. '  ')
+            end
         end
-        local comments = draft_counts[entry.path] and (' ●%d'):format(draft_counts[entry.path]) or ''
-        table.insert(lines, ('%s%s %s%s%s'):format(marker, entry.status, entry.path, counts, comments))
+        for _, file in ipairs(t.files) do
+            local e, count = s.files[file.index], counts[s.files[file.index].path]
+            local badges = count
+                    and ((count.draft > 0 and (' •' .. count.draft) or '') .. (count.unresolved > 0 and (' ◇' .. count.unresolved) or ''))
+                or ''
+            if s.viewed and s.viewed[e.path] then
+                badges = badges .. ' ✓'
+            end
+            local prefix = indent .. (active == e.path and '▸' or ' ') .. e.status .. ' '
+            local suffix = (' +%d −%d%s'):format(e.additions, e.deletions, badges)
+            emit(
+                prefix
+                    .. util.truncate(file.label, math.max(1, width - vim.fn.strdisplaywidth(prefix .. suffix)))
+                    .. suffix,
+                { index = file.index },
+                active == e.path and 'RedlinePanelActive' or nil
+            )
+        end
     end
-
+    visit(root, '')
+    if visible == 0 then
+        emit(' No matching changes', nil, 'RedlinePanelMeta')
+    end
+    if s.sync_status then
+        emit('', nil)
+        emit(' ' .. s.sync_status, nil, 'RedlinePanelStatus')
+    end
+    s.panel_rows = rowmap
     vim.bo[buf].modifiable = true
-    vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+    api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     vim.bo[buf].modifiable = false
-
-    vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
-    vim.hl.range(buf, ns, 'RedlineTitle', { 0, 0 }, { 0, -1 })
-    vim.hl.range(buf, ns, 'RedlinePanelMeta', { 1, 0 }, { 1, -1 })
-    for display, i in ipairs(visible) do
-        local entry = session.files[i]
-        local row = HEADER_LINES + display - 1
-        local line = lines[row + 1]
-        -- The current-file marker '▸' is multibyte; find the status letter's
-        -- byte offset instead of assuming column 1.
-        local status_col = (i == session.file_index) and #'▸' or 1
-        vim.hl.range(buf, ns, status_hl[entry.status] or 'RedlineChange', { row, status_col }, { row, status_col + 1 })
-        -- Dim the directory portion of the path (basename stays default fg).
-        local path_start = status_col + 2 -- status letter + separating space
-        local slash = entry.path:match('^.*()/')
-        if slash then
-            vim.hl.range(buf, ns, 'RedlinePanelDir', { row, path_start }, { row, path_start + slash })
-        end
-        local counts_at, counts_end = line:find(' %+%d+ %-%d+')
-        if counts_at then
-            local minus_at = line:find(' %-%d+', counts_at + 1)
-            vim.hl.range(buf, ns, 'RedlineAdd', { row, counts_at }, { row, minus_at })
-            vim.hl.range(buf, ns, 'RedlineDelete', { row, minus_at }, { row, counts_end })
-        end
-        local dot_at = line:find(' ●%d+$')
-        if dot_at then
-            vim.hl.range(buf, ns, 'RedlineComment', { row, dot_at }, { row, -1 })
-        end
+    api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+    for row, group in pairs(styles) do
+        api.nvim_buf_set_extmark(buf, ns, row - 1, 0, { line_hl_group = group })
     end
+    view.lnum = math.min(view.lnum, #lines)
+    api.nvim_win_call(win, function()
+        vim.fn.winrestview(view)
+    end)
 end
 
 return M
