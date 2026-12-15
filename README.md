@@ -80,6 +80,12 @@ The changed-files sidebar shows just the active shortcut for opening the full sh
 
 ## GitHub drafts and updates
 
+Open **`<leader>rs`** or `:Review submit` to review everything in one window. It shows your account, the pinned commit, pending GitHub comments (including browser drafts), and any local-only files that won’t be sent.
+
+- Use `j`/`k` to scroll or `Tab`/`Shift-Tab` to jump between actions. Press `Enter` on a verdict to select it.
+- Press `i` to write the summary. `Esc` returns to the form. To change a pending comment, press `e` on it and `Ctrl-s` to save just that draft.
+- **Press `Enter` on `[ Publish review · … ]` to publish.** Selecting a verdict or editing text never publishes. Use `q` to close the form without publishing.
+
 Use `<leader>re` on a commented line. If several comments or replies are editable, Redline asks which one to edit. You can also press `e` on an editable comment in a discussion or pending review preview. Confirm with `Ctrl-s`. Editing a pending comment does not publish it. To change the code in an automatically generated suggestion, edit and save the source file; the comment editor changes its explanation only.
 
 An unchanged suggestion keeps its ID. A new body updates that ID. When ranges move, merge, or split, Redline checks the replacements on GitHub before removing superseded drafts. You may see both versions while the operation is in progress; submission waits for reconciliation.
@@ -88,7 +94,7 @@ If an explanation would be lost, an external suggestion overlaps your edit, or a
 
 Saving first writes the source file normally, then Redline converts eligible saved replacements into suggestions against the pinned PR head. A spinner indicates GitHub activity. Rapid saves converge to the most recent saved contents; saving an undo removes your corresponding generated draft. Unsaved edits and formatter changes made externally after a write aren't automatically sent. If the last captured file changes on disk, status and submission preflight ask you to inspect it and save again. Redline observes writes to the PR worktree while its review tab is open, including writes in other windows. It does not upload edits in the original checkout.
 
-Redline resumes an existing pending review for the authenticated account when the revision matches. The submission preview includes browser-created drafts. `:Review status` reports queued, blocked, and unacknowledged operations; `:Review sync` retries recovery. If a request might have succeeded, Redline reads the pending review before deciding whether it is safe to continue. Edits outside supported GitHub patch ranges stay local.
+Redline resumes an existing pending review for the authenticated account when the revision matches. `:Review status` reports queued, blocked, and unacknowledged operations; `:Review sync` retries recovery. If a request might have succeeded, Redline reads the pending review before deciding whether it is safe to continue. Edits outside supported GitHub patch ranges stay local.
 
 If the PR changes, `:Review latest` opens the new revision without overwriting the old workspace. It can carry forward independent edits as unsaved changes for inspection; overlapping changes stay in the original worktree for manual resolution. The handoff list also checks existing drafts against GitHub and offers eligible translated comments for explicit copying. GitHub cannot move a pending review to a different commit. If an older pending review blocks new drafts, use `gx` to inspect it on GitHub, then `r` to recheck. Redline never discards it for you.
 

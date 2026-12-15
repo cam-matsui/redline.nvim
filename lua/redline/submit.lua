@@ -16,7 +16,8 @@ end
 
 local function blocked(s, state)
     local w = s.writer
-    return (unsaved(s) and ('Save or undo unsaved changes in ' .. unsaved(s)))
+    local dirty = unsaved(s)
+    return (dirty and ('Save or undo unsaved changes in ' .. dirty))
         or require('redline.save').changed(s)
         or sync.fence(w, state)
         or ((w.data.pause or next(w.data.conflicts) or next(w.data.transforms)) and 'Resolve pending changes with :Review status')
@@ -51,40 +52,91 @@ local function report(message)
     vim.notify('redline: ' .. tostring(message), vim.log.levels.WARN)
 end
 
-local function post(s, state, event, body)
+local function same_preview(state, now)
+    return state.viewer.id == now.viewer.id and fingerprint(state) == fingerprint(now)
+end
+
+-- Keep the writer reserved from the first journalled intent through the
+-- response, even if the user closes the modal while the request is running.
+local function post(s, view, state, event, body)
     local w = s.writer
     local generation = w.generation
-    local function guard(waited, ready)
-        local function changed()
-            return s.closed or generation ~= w.generation or unsaved(s) or require('redline.save').changed(s) or w.error
-        end
-        if changed() then
-            return ready(false, 'Review changed; reopen the preview')
-        end
-        if not waited then
-            return ready(true)
-        end
-        github.pending(s.pr, function(now, err)
-            if
-                not now
-                or changed()
-                or sync.fence(w, now)
-                or now.viewer.id ~= state.viewer.id
-                or fingerprint(now) ~= fingerprint(state)
-            then
-                return ready(false, err or 'Pending review changed while queued; reopen the preview')
+    local creating = not state.review
+    w.busy, view.sending = true, true
+    view.wait('Publishing review…')
+    local function finish(problem)
+        view.close()
+        w.submission = nil
+        if problem then
+            local pause = w.data.in_flight ~= nil or w.error ~= nil
+            sync.finish(w, problem:gsub('[\r\n]', ' '), pause)
+            if not pause then
+                report(problem)
             end
+            return
+        end
+        sync.finish(w, 'Review submitted')
+        for session in pairs(w.sessions) do
+            require('redline.session').reload_threads(session)
+        end
+        vim.notify(('redline: submitted %s on #%s at %s'):format(event, s.pr.number, s.pr.head_oid:sub(1, 8)))
+    end
+    local function persist()
+        if sync.persist(w) then
+            return true
+        end
+        finish(w.error)
+    end
+    local function changed()
+        return s.closed
+            or not view.valid()
+            or generation ~= w.generation
+            or unsaved(s)
+            or require('redline.save').changed(s)
+            or w.error
+    end
+    local function guard(waited, ready)
+        local function check_journal()
             local fresh, problem = require('redline.journal').current(w.path, w.data.revision)
             ready(fresh == true, problem)
+        end
+        if changed() then
+            return ready(false, 'Review changed or closed; reopen the preview')
+        end
+        -- A just-created pending review has not yet been read by ID. Even
+        -- without a queue delay, verify it is still empty before publication.
+        if not waited and not (creating and state.review) then
+            return check_journal()
+        end
+        github.pending(s.pr, function(now, err)
+            if not now or changed() or sync.fence(w, now) or not same_preview(state, now) then
+                return ready(false, err or 'Pending review changed while queued; reopen the preview')
+            end
+            check_journal()
         end)
+    end
+    local function failed(err, certain)
+        if certain then
+            w.data.in_flight = nil
+            if not persist() then
+                return
+            end
+        else
+            err = (err or 'Submission not confirmed') .. ' · verify on GitHub or run :Review sync before retrying'
+        end
+        finish(err or 'Review not submitted')
     end
     local function submit(review)
         w.data.review = review.id
-        w.data.viewer = state.viewer.id
         local batch = vim.deepcopy(w.data.wanted)
-        w.data.in_flight = { action = 'submit', id = review.id, body = body, event = event, batch = batch }
-        if not sync.persist(w) then
-            w.busy = false
+        w.data.in_flight = {
+            action = 'submit',
+            id = review.id,
+            body = body,
+            event = event,
+            batch = batch,
+        }
+        if not persist() then
             return
         end
         github.mutate(
@@ -92,35 +144,23 @@ local function post(s, state, event, body)
             'submit',
             { pullRequestReviewId = review.id, event = event, body = body },
             function(result, err, unknown)
-                w.busy = false
                 if not result or result.state ~= sync.verdict_states[event] or result.id ~= review.id then
-                    if not unknown and not result then
-                        w.data.in_flight = nil
-                        sync.persist(w)
-                    end
-                    sync.redraw(w, err or 'Submission not confirmed; verify on GitHub', true)
-                    return
+                    return failed(err, not result and unknown == false)
                 end
                 if not sync.mark_submitted(w, batch) then
-                    return
+                    return finish(w.error)
                 end
-                sync.redraw(w, 'Review submitted')
-                require('redline.session').reload_threads(s)
-                if w.generation ~= generation then
-                    sync.retry(s)
-                end
+                finish()
             end,
             guard
         )
     end
-    if state.review then
-        submit(state.review)
-        return
-    end
     w.data.viewer = state.viewer.id
+    if state.review then
+        return submit(state.review)
+    end
     w.data.in_flight = { action = 'start' }
-    if not sync.persist(w) then
-        w.busy = false
+    if not persist() then
         return
     end
     github.mutate(
@@ -130,214 +170,176 @@ local function post(s, state, event, body)
         function(review, err, unknown)
             if
                 not review
+                or not review.id
+                or review.viewerDidAuthor == false
                 or review.state ~= 'PENDING'
                 or type(review.commit) ~= 'table'
                 or review.commit.oid ~= s.pr.head_oid
             then
-                w.busy = false
-                if not unknown and not review then
-                    w.data.in_flight = nil
-                    sync.persist(w)
-                end
-                report(err or 'Pending review not confirmed at the reviewed commit')
-                return
+                return failed(
+                    err or 'Pending review not confirmed at the reviewed commit',
+                    not review and unknown == false
+                )
             end
-            if s.closed or generation ~= w.generation or next(w.data.saved) or unsaved(s) then
-                w.busy = false
-                w.data.review, w.data.in_flight = review.id, nil
-                sync.persist(w)
-                sync.retry(s)
-                report('A file changed; reopen the submission preview')
-                return
+            if changed() then
+                w.data.review = review.id
+                return failed('Review changed or closed; the new review is still pending', true)
             end
-            state.review = { id = review.id, body = '' }
+            state.review = review
             submit(review)
         end,
         guard
     )
 end
 
-local function decide(s, state, preview_generation)
-    local w = s.writer
-    local options = { 'COMMENT' }
-    if not state.author or state.viewer.login ~= state.author.login then
-        vim.list_extend(options, { 'APPROVE', 'REQUEST_CHANGES' })
-    end
-    vim.ui.select(options, { prompt = 'Review verdict' }, function(event)
-        if not event or s.closed then
-            return
-        end
-        local initial = state.review and state.review.body or ''
-        require('redline.ui.input').open({
-            title = ' Review summary · <C-s> to confirm ',
-            initial = vim.split(initial, '\n', { plain = true }),
-            on_confirm = function(lines)
-                local body = table.concat(lines, '\n')
-                if
-                    vim.trim(body) == ''
-                    and (event == 'REQUEST_CHANGES' or (event == 'COMMENT' and not next(state.comments)))
-                then
-                    report('Enter a summary for this verdict')
-                    return
-                end
-                if w.busy or w.scheduled or w.generation ~= preview_generation then
-                    report('Synchronization changed; reopen the preview')
-                    return
-                end
-                if
-                    vim.fn.confirm(
-                        ('Publish %s as @%s at %s with %d pending comments?\n%d local-only files excluded.\n\n%s'):format(
-                            event,
-                            state.viewer.login,
-                            s.pr.head_oid:sub(1, 8),
-                            vim.tbl_count(state.comments),
-                            vim.tbl_count(w.data.blocked),
-                            body
-                        ),
-                        '&Publish\n&Cancel',
-                        2
-                    ) ~= 1
-                then
-                    return
-                end
-                w.busy = true
-                require('redline.git').resolve(s.root, 'HEAD', function(oid)
-                    if oid ~= s.pr.head_oid then
-                        w.busy = false
-                        report('Workspace HEAD changed')
-                        return
-                    end
-                    github.pending(s.pr, function(now, err)
-                        if not now or s.closed then
-                            w.busy = false
-                            if err then
-                                report(err)
-                            end
-                            return
-                        end
-                        local problem = blocked(s, now)
-                        if
-                            problem
-                            or w.generation ~= preview_generation
-                            or now.viewer.id ~= state.viewer.id
-                            or fingerprint(now) ~= fingerprint(state)
-                        then
-                            w.busy = false
-                            report(problem or 'Pending review changed; reopen the preview')
-                            return
-                        end
-                        post(s, now, event, body)
-                    end)
-                end)
-            end,
-        })
-    end)
-end
-
 function M.start(s)
-    if not s or not s.pr then
+    if not s or not s.pr or s.closed then
         return
     end
     if s.writer and s.writer.data.pause then
-        report('Resolve the pending conflict with :Review status')
-        return
+        return report('Resolve the pending conflict with :Review status')
     end
     local path = unsaved(s)
     if path then
-        report('Save or undo unsaved changes in ' .. path)
-        return
+        return report('Save or undo unsaved changes in ' .. path)
     end
     local changed = require('redline.save').changed(s)
     if changed then
         return report(changed)
     end
-    sync.retry(s, function(ok, err)
-        if not ok or s.closed then
-            if err then
-                report(err)
-            end
-            return
+    local w = s.writer or sync.attach(s)
+    local active = w.submission
+    if active and (active.sending or active.valid()) then
+        if active.valid() and vim.api.nvim_win_get_tabpage(active.win) == vim.api.nvim_get_current_tabpage() then
+            vim.api.nvim_set_current_win(active.win)
+        else
+            report('Review submission already in progress')
         end
-        github.pending(s.pr, function(state, error)
-            if not state or s.closed then
-                if error then
-                    report(error)
+        return
+    end
+    local view = require('redline.ui.submission').open(s)
+    w.submission = view
+    local generation
+    local function current()
+        return w.submission == view and not s.closed and view.valid()
+    end
+    function view.on_close()
+        if not view.sending and w.submission == view then
+            w.submission = nil
+        end
+    end
+    local function stop(message)
+        if view.state then
+            -- Keep the composed summary visible for copying after a stale read.
+            view.wait(message:gsub('[\r\n]', ' '))
+        else
+            view.close()
+        end
+        report(message)
+    end
+    local function load()
+        local intent = w.data.in_flight
+        local recovering = intent and intent.action == 'submit'
+        sync.retry(s, function(ok, err)
+            if not current() then
+                return
+            end
+            if not ok then
+                return stop(err or 'Draft synchronization failed')
+            end
+            if recovering then
+                -- Reconciliation confirmed the exact previous submission.
+                -- This invocation is recovery, not permission for another one.
+                return stop('Previous review already submitted; no second review sent')
+            end
+            github.pending(s.pr, function(state, problem)
+                if not current() then
+                    return
                 end
-                return
-            end
-            local problem = blocked(s, state)
-            if problem then
-                report(problem)
-                return
-            end
-            local lines = {
-                ('%d pending GitHub comments · %s'):format(vim.tbl_count(state.comments), s.pr.head_oid:sub(1, 8)),
-                '',
-            }
-            local preview_generation = s.writer.generation
-            if state.review and state.review.body and state.review.body ~= '' then
-                vim.list_extend(lines, vim.split(state.review.body, '\n', { plain = true }))
-                lines[#lines + 1] = ''
-            end
-            local rows = {}
-            local ordered = vim.tbl_values(state.comments)
-            table.sort(ordered, function(a, b)
-                return (a.path or '') .. a.id < (b.path or '') .. b.id
+                local issue = state and blocked(s, state)
+                if not state or issue then
+                    return stop(problem or issue or 'Cannot load the pending review')
+                end
+                local old = view.state
+                if
+                    old
+                    and (
+                        old.viewer.id ~= state.viewer.id
+                        or not state.review
+                        or state.review.id ~= old.review.id
+                        or state.review.body ~= old.review.body
+                    )
+                then
+                    return stop('Review or summary changed on GitHub; reopen the preview')
+                end
+                generation = w.generation
+                view.show(state)
             end)
-            for _, c in ipairs(ordered) do
-                local first = type(c.startLine) == 'number' and c.startLine .. '–' or ''
-                local badge = type(c.replyTo) == 'table' and ' · reply' or ''
-                if c.outdated then
-                    badge = badge .. ' · outdated'
-                end
-                local row = #lines + 1
-                lines[row] = ('%s:%s%s%s'):format(
-                    c.path or 'Review',
-                    first,
-                    c.line ~= vim.NIL and c.line or 'file',
-                    badge
-                )
-                vim.list_extend(lines, vim.split(c.body, '\n', { plain = true }))
-                for i = row, #lines do
-                    rows[i] = c
-                end
-                lines[#lines + 1] = ''
-            end
-            if next(s.writer.data.blocked) then
-                lines[#lines + 1] = 'Local-only changes (not included):'
-                for file, reason in pairs(s.writer.data.blocked) do
-                    lines[#lines + 1] = file .. ': ' .. reason
-                end
-            end
-            local buf, win =
-                require('redline.ui.overview').show(lines, {}, ' Pending review · e Edit · Enter Continue ')
-            if win then
-                vim.keymap.set('n', 'e', function()
-                    local c = rows[vim.api.nvim_win_get_cursor(win)[1]]
-                    if not c then
-                        return report('Select a pending comment')
-                    end
-                    local comments = require('redline.comments')
-                    local draft, err = comments.pending_edit(s, state, c)
-                    if not draft then
-                        return report(err)
-                    end
-                    -- Never leave a stale submission preview open during an
-                    -- edit. On success build a new verified preview.
-                    vim.api.nvim_win_close(win, false)
-                    comments.edit(draft, s, function()
-                        if not s.closed and require('redline.session').current == s then
-                            M.start(s)
-                        end
-                    end)
-                end, { buffer = buf, desc = 'Edit pending comment' })
-                vim.keymap.set('n', '<CR>', function()
-                    vim.api.nvim_win_close(win, false)
-                    decide(s, state, preview_generation)
-                end, { buffer = vim.api.nvim_win_get_buf(win), nowait = true })
-            end
         end)
-    end)
+    end
+    local function outdated()
+        return w.busy or w.scheduled or generation ~= w.generation
+    end
+    function view.on_edit(c, compose)
+        if outdated() then
+            return stop('Synchronization changed; reopen the preview')
+        end
+        local comments = require('redline.comments')
+        local draft, err = comments.pending_edit(s, view.state, c)
+        if not draft then
+            return report(err)
+        end
+        comments.edit(draft, s, function(ok)
+            if current() then
+                if ok == false then
+                    return stop('Draft edit not confirmed; inspect GitHub and reopen the preview')
+                end
+                load()
+            end
+        end, function(input)
+            local apply = input.on_confirm
+            input.on_confirm = function(text)
+                if not current() or outdated() then
+                    return stop('Synchronization changed; reopen the preview')
+                end
+                if not draft.generated and vim.trim(table.concat(text, '\n')) == '' then
+                    return report('A comment cannot be empty')
+                end
+                view.wait('Updating pending comment…')
+                apply(text)
+            end
+            compose(input)
+        end)
+    end
+    function view.on_publish(event, body)
+        local state = view.state
+        if vim.trim(body) == '' and (event == 'REQUEST_CHANGES' or event == 'COMMENT' and not next(state.comments)) then
+            return report('Enter a summary for this verdict')
+        end
+        if outdated() then
+            return stop('Synchronization changed; reopen the preview')
+        end
+        view.wait('Verifying review before publication…')
+        require('redline.git').resolve(s.root, 'HEAD', function(oid)
+            if not current() then
+                return
+            end
+            if oid ~= s.pr.head_oid then
+                return stop('Workspace HEAD changed')
+            end
+            github.pending(s.pr, function(now, err)
+                if not current() then
+                    return
+                end
+                local problem = now and blocked(s, now)
+                if not now or problem or outdated() or not same_preview(state, now) then
+                    return stop(err or problem or 'Pending review changed; reopen the preview')
+                end
+                post(s, view, now, event, body)
+            end)
+        end)
+    end
+    load()
 end
 
 return M

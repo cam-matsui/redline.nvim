@@ -631,6 +631,11 @@ function M.open()
     refresh()
 end
 
+-- Submission uses the same responsive float and highlighted sections.
+M.builder = builder
+M.section = section
+M.update = update_buffer
+
 -- Exposed for tests.
 M._render = render
 

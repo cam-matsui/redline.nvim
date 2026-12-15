@@ -109,9 +109,20 @@ tracks GitHub calls. Offline writes and failed operations remain recoverable in
 stdpath('state')/redline/pending. Journals can contain code and draft text.
 Submission checks the last captured file contents against disk. If a formatter
 changed the file after the write, inspect and save it again before submitting.
-Only explicit submission publishes a pending review. Use :Review edit under
-the cursor or e on a comment in the pending preview. If more than one comment
-is editable, pick the author and body you want. Confirm with CTRL-S. Generated
+:Review submit opens one form showing your account, pinned commit, pending
+comments (including browser drafts) and local-only exclusions. Form controls:
+  j / k           Move through the form
+  Tab / Shift-Tab Jump between actions and comments
+  Enter           Select a verdict, edit the summary, or activate Publish
+  i               Edit the summary in place; Esc returns to the form
+  e               Edit a pending comment; CTRL-S saves only that draft
+  q               Cancel a comment edit or close the form
+
+Only Enter on the Publish review row publishes feedback. Repeating the command
+reuses the open form.
+
+Use :Review edit under the cursor or e on a comment in the pending preview.
+If multiple comments are editable, choose one. Confirm with CTRL-S. Generated
 suggestions let you edit their explanation; change their code in the source
 buffer and save it. Editing a published comment, deleting an existing GitHub
 comment, and resolving a remote thread act directly on GitHub.
