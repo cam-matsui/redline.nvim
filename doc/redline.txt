@@ -119,7 +119,9 @@ comments (including browser drafts) and local-only exclusions. Form controls:
   q               Cancel a comment edit or close the form
 
 Only Enter on the Publish review row publishes feedback. Repeating the command
-reuses the open form.
+reuses the open form. The same verdict and summary on the same commit are
+blocked without new pending comments. If a response is lost, :Review sync
+checks the exact GitHub review ID rather than submitting another review.
 
 Use :Review edit under the cursor or e on a comment in the pending preview.
 If multiple comments are editable, choose one. Confirm with CTRL-S. Generated

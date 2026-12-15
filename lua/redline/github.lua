@@ -166,7 +166,7 @@ function M.threads(pr, cb)
 end
 
 -- Pending review discovery and a revision/account fence for every sync pass.
-function M.pending(pr, cb)
+function M.pending(pr, cb, opts)
     local function viewer_done(data, err, uncertain)
         local viewer = data and value(data.viewer)
         if not viewer then
@@ -175,11 +175,13 @@ function M.pending(pr, cb)
         end
         M.gql(
             pr,
-            [[query($id:ID!, $author:String!) {
+            [[query($id:ID!, $author:String!, $history:Boolean!) {
             node(id:$id) { ... on PullRequest { headRefOid baseRefOid state author { login }
                 reviews(author:$author,states:[PENDING],first:2) { nodes { id state body viewerDidAuthor commit { oid } } }
+                lastSubmitted: reviews(author:$author,states:[APPROVED,COMMENTED,CHANGES_REQUESTED,DISMISSED],last:1)
+                    @include(if:$history) { nodes { id state body viewerDidAuthor commit { oid } } }
             } } }]],
-            { id = pr.node_id, author = viewer.login },
+            { id = pr.node_id, author = viewer.login, history = opts and opts.history or false },
             'sync',
             'Checking pending review',
             function(res, e, u)
@@ -193,6 +195,11 @@ function M.pending(pr, cb)
                     cb(nil, 'Ambiguous pending reviews')
                     return
                 end
+                local history = value(node.lastSubmitted)
+                if opts and opts.history and (not history or type(history.nodes) ~= 'table') then
+                    cb(nil, 'Could not verify your previous review')
+                    return
+                end
                 local review = reviews[1]
                 local state = {
                     viewer = viewer,
@@ -201,6 +208,7 @@ function M.pending(pr, cb)
                     state = node.state,
                     author = value(node.author),
                     review = review,
+                    last_submitted = history and value(history.nodes[1]),
                     comments = {},
                 }
                 if not review then

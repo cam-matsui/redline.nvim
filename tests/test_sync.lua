@@ -37,6 +37,7 @@ local function fixture(fn)
         comments = {},
     }
     local calls, control = {}, {}
+    local review_number = 6
     local function pending(_, cb)
         vim.schedule(function()
             cb(vim.deepcopy(remote))
@@ -57,7 +58,9 @@ local function fixture(fn)
         if action == 'start' then
             eq('head-1', input.commitOID)
             eq(nil, input.event)
-            remote.review = { id = 'review-7', state = 'PENDING', commit = { oid = 'head-1' } }
+            -- GitHub never reuses a submitted review's ID for a later draft.
+            review_number = review_number + 1
+            remote.review = { id = 'review-' .. review_number, state = 'PENDING', commit = { oid = 'head-1' } }
             vim.schedule(function()
                 if control.unknown_start then
                     cb(nil, 'start timed out', true)
@@ -66,7 +69,7 @@ local function fixture(fn)
                 cb(vim.deepcopy(remote.review))
             end)
         elseif action == 'create' then
-            eq('review-7', input.pullRequestReviewId)
+            eq(remote.review.id, input.pullRequestReviewId)
             local node = 'draft-' .. #calls
             local comment = {
                 id = node,
@@ -747,6 +750,8 @@ describe('pending review synchronization', function()
             idle(w)
             github.review = prior
             eq('review-7', requested)
+            eq('review-7', journal.read(w.path).last_submission.id)
+            eq('review-8', calls[4].input.pullRequestReviewId)
             eq(nil, w.error)
             eq(4, #calls)
             eq('start', calls[3].action)

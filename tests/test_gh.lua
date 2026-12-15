@@ -68,6 +68,48 @@ describe('gh wrapper', function()
         end)
     end)
 
+    it('requests the authenticated viewer’s previous verdict only for submission reads', function()
+        local github = require('redline.github')
+        local gql = github.gql
+        local last = { id = 'prior', state = 'APPROVED', viewerDidAuthor = true, commit = { oid = 'head' } }
+        local reads, missing = {}, false
+        github.gql = function(_, query, variables, _, _, cb)
+            if query:find('viewer { id login }', 1, true) then
+                return cb({ viewer = { id = 'user-id', login = 'reviewer' } })
+            end
+            eq('reviewer', variables.author)
+            assert(query:find('lastSubmitted: reviews(author:$author', 1, true))
+            reads[#reads + 1] = variables.history
+            cb({
+                node = {
+                    state = 'OPEN',
+                    headRefOid = 'head',
+                    baseRefOid = 'base',
+                    reviews = { nodes = {} },
+                    lastSubmitted = variables.history and not missing and { nodes = { last } } or nil,
+                },
+            })
+        end
+        local ok, err = pcall(function()
+            local pr = { node_id = 'pr' }
+            github.pending(pr, function(state)
+                eq(nil, state.last_submitted)
+            end)
+            github.pending(pr, function(state)
+                eq(nil, state.review)
+                eq(last, state.last_submitted)
+            end, { history = true })
+            missing = true
+            github.pending(pr, function(state, problem)
+                eq(nil, state)
+                assert(problem:find('previous review', 1, true))
+            end, { history = true })
+            eq({ false, true, true }, reads)
+        end)
+        github.gql = gql
+        assert(ok, err)
+    end)
+
     it('reports errors without decoding', function()
         with_fake_system({ code = 1, stderr = 'HTTP 422' }, function()
             local err

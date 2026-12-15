@@ -31,6 +31,10 @@ local function fingerprint(state)
     local keys = vim.tbl_keys(state.comments)
     table.sort(keys)
     local fields = { state.review and state.review.id or '', state.review and state.review.body or '' }
+    local last = state.last_submitted
+    if last then
+        vim.list_extend(fields, { last.id, last.state, last.body or '' })
+    end
     for _, id in ipairs(keys) do
         local c = state.comments[id]
         vim.list_extend(fields, {
@@ -50,6 +54,35 @@ end
 
 local function report(message)
     vim.notify('redline: ' .. tostring(message), vim.log.levels.WARN)
+end
+
+-- Include the viewer's latest verdict in the existing pending-review read.
+-- This is never inferred from the overview cache or a count of timeline rows.
+local function pending(s, cb)
+    github.pending(s.pr, cb, { history = true })
+end
+
+local function previous(w, state)
+    local last, receipt = state.last_submitted, w.data.last_submission
+    -- GitHub can still return the verdict that preceded our last confirmed
+    -- write. Prefer the receipt in that case, but honor a newer verdict or
+    -- dismissal. The journal is scoped to the pinned revision and viewer.
+    if receipt and (not last or last.id == receipt.previous_id) then
+        return receipt.state, receipt.digest
+    end
+    if last and last.viewerDidAuthor and type(last.commit) == 'table' and last.commit.oid == w.pr.head_oid then
+        return last.state, sync.summary_digest(last.body)
+    end
+end
+
+local function duplicate(w, state, event, body)
+    if next(state.comments) then
+        return -- A follow-up with new pending drafts is a different review.
+    end
+    local verdict, digest = previous(w, state)
+    if verdict == sync.verdict_states[event] and (vim.trim(body) == '' or digest == sync.summary_digest(body)) then
+        return 'You already submitted this verdict on this revision. Add new feedback or change the verdict.'
+    end
 end
 
 local function same_preview(state, now)
@@ -108,7 +141,7 @@ local function post(s, view, state, event, body)
         if not waited and not (creating and state.review) then
             return check_journal()
         end
-        github.pending(s.pr, function(now, err)
+        pending(s, function(now, err)
             if not now or changed() or sync.fence(w, now) or not same_preview(state, now) then
                 return ready(false, err or 'Pending review changed while queued; reopen the preview')
             end
@@ -132,6 +165,7 @@ local function post(s, view, state, event, body)
         w.data.in_flight = {
             action = 'submit',
             id = review.id,
+            previous_id = state.last_submitted and state.last_submitted.id,
             body = body,
             event = event,
             batch = batch,
@@ -250,9 +284,12 @@ function M.start(s)
             if recovering then
                 -- Reconciliation confirmed the exact previous submission.
                 -- This invocation is recovery, not permission for another one.
-                return stop('Previous review already submitted; no second review sent')
+                if w.data.last_submission and w.data.last_submission.id == intent.id then
+                    return stop('Previous review already submitted; no second review sent')
+                end
+                return stop('Previous submission not confirmed; inspect it on GitHub')
             end
-            github.pending(s.pr, function(state, problem)
+            pending(s, function(state, problem)
                 if not current() then
                     return
                 end
@@ -273,7 +310,7 @@ function M.start(s)
                     return stop('Review or summary changed on GitHub; reopen the preview')
                 end
                 generation = w.generation
-                view.show(state)
+                view.show(state, previous(w, state))
             end)
         end)
     end
@@ -319,6 +356,10 @@ function M.start(s)
         if outdated() then
             return stop('Synchronization changed; reopen the preview')
         end
+        local repeat_review = duplicate(w, state, event, body)
+        if repeat_review then
+            return report(repeat_review)
+        end
         view.wait('Verifying review before publication…')
         require('redline.git').resolve(s.root, 'HEAD', function(oid)
             if not current() then
@@ -327,11 +368,11 @@ function M.start(s)
             if oid ~= s.pr.head_oid then
                 return stop('Workspace HEAD changed')
             end
-            github.pending(s.pr, function(now, err)
+            pending(s, function(now, err)
                 if not current() then
                     return
                 end
-                local problem = now and blocked(s, now)
+                local problem = now and (blocked(s, now) or duplicate(w, now, event, body))
                 if not now or problem or outdated() or not same_preview(state, now) then
                     return stop(err or problem or 'Pending review changed; reopen the preview')
                 end
