@@ -174,6 +174,88 @@ describe('overview render', function()
         assert(ok, err)
     end)
 
+    it('renders cached PR and stack data before refresh, ignoring stale requests across opens', function()
+        local api = vim.api
+        local sessions, gh, github = require('redline.session'), require('redline.gh'), require('redline.github')
+        local tab = api.nvim_get_current_tabpage()
+        local saved, view, stack, open = sessions.tabs[tab], gh.pr_overview, github.stack, vim.ui.open
+        local overview_data, stack_data, url, win
+        gh.pr_overview = function(_, _, cb)
+            overview_data = cb
+        end
+        github.stack = function(_, cb)
+            stack_data = cb
+        end
+        vim.ui.open = function(link)
+            url = link
+        end
+        local function start()
+            overview.open()
+            win = api.nvim_get_current_win()
+        end
+        local function content()
+            return table.concat(api.nvim_buf_get_lines(0, 0, -1, false), '\n')
+        end
+        local function has(text)
+            assert(content():find(text, 1, true), 'missing ' .. text)
+        end
+        local s = { pr = { url = PR.url, number = 42, head_oid = 'head' }, layout = {} }
+        sessions.tabs[tab] = s
+        local ok, err = xpcall(function()
+            start()
+            has('Loading PR details')
+            local response = vim.deepcopy(PR)
+            response.statusCheckRollup[1].detailsUrl = 'https://example.org/build/old'
+            overview_data(response)
+            stack_data({ number = 18, size = 1, position = 1, baseRefName = 'main', entries = {} })
+            has('Stack #18')
+            api.nvim_win_close(win, false)
+            s.sync_status = 'New sync status'
+            start()
+            has('Showing cached PR details')
+            has('New sync status')
+            has('Please fix lint.')
+            has('Stack #18')
+            assert(not content():find('Loading PR details', 1, true))
+            vim.fn.search('✓ build')
+            api.nvim_feedkeys('gx', 'xt', false)
+            eq(response.statusCheckRollup[1].detailsUrl, url)
+            local stale, old_stack = overview_data, stack_data
+            api.nvim_win_close(win, false)
+            start()
+            overview_data(nil)
+            stack_data(nil, 'unavailable')
+            has('Refresh failed')
+            has('Please fix lint.')
+            has('Stack #18')
+            api.nvim_feedkeys('R', 'xt', false)
+            has('Showing cached PR details')
+            local fresh = vim.deepcopy(PR)
+            fresh.body = 'Updated description'
+            overview_data(fresh)
+            has('Updated description')
+            has('Stack #18')
+            stack_data(false)
+            stale(response)
+            old_stack({ number = 99, size = 1, position = 1, baseRefName = 'main', entries = {} })
+            api.nvim_win_close(win, false)
+            start()
+            has('Updated description')
+            assert(not content():find('Stack #', 1, true))
+            api.nvim_win_close(win, false)
+            sessions.tabs[tab] = { pr = { url = 'https://github.com/other/r/pull/42', number = 42 }, layout = {} }
+            start()
+            has('Loading PR details')
+            assert(not content():find('Updated description', 1, true))
+            eq(nil, response.stack, 'cached API data should not be annotated by the renderer')
+        end, debug.traceback)
+        if win and api.nvim_win_is_valid(win) then
+            api.nvim_win_close(win, false)
+        end
+        sessions.tabs[tab], gh.pr_overview, github.stack, vim.ui.open = saved, view, stack, open
+        assert(ok, err)
+    end)
+
     it('handles a missing body and empty conversation', function()
         local empty = vim.tbl_extend('force', PR, { body = '', comments = {} })
         local t = table.concat(overview._render(empty), '\n')

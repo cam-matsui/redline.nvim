@@ -146,6 +146,7 @@ function M.stop(s, tab_gone)
         return
     end
     s.closed = true
+    s.overview_cache = nil
     if s.layout.tabpage then
         M.tabs[s.layout.tabpage] = nil
     end

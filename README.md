@@ -96,7 +96,7 @@ Use `:Review export-patch` to preview saved tracked changes and `:write {path}` 
 
 Reopening a PR or historical target reuses its managed worktree; re-opening the same pinned PR restores its local draft journal. Paths are under `stdpath('data')/redline` and `stdpath('state')/redline`. Redline doesn't automatically remove worktrees. Inspect changes before using Git's ordinary worktree cleanup commands.
 
-The PR overview opens at a readable size while it loads native GitHub stacks, CI checks, and PR metadata. Use `s` to open a stack member, `R` to refresh details, and `gx` to open a contextual link (or the PR if the row has no link). Some GitHub fields may be unavailable depending on the host and permissions.
+Reopening the PR overview immediately shows the last successful PR details and stack from this review session while GitHub refreshes them. A failed refresh keeps the cached content visible. This in-memory cache is for display only. Use `s` to open a stack member, `R` to refresh details, and `gx` to open a contextual link (or the PR if the row has no link). Some GitHub fields may be unavailable depending on the host and permissions.
 
 ## Agent review workflow
 
