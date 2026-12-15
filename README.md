@@ -76,7 +76,7 @@ In the file panel: `<Enter>` opens a file or toggles a directory, `h`/`l` collap
 
 In inline view, deleted rows start at the same code column as the editable lines and scroll horizontally with them. In split view, the original pane uses red, the updated pane uses green, and unchanged code keeps your theme. Set `diff = { style = 'native' }` to use your theme's native diff highlighting, or `diff = { word_highlight = false }` to omit the stronger changed-text backgrounds. If another native diff is active in the review tab, Redline shows its inline view rather than joining that comparison.
 
-The changed-files sidebar keeps a shortcut legend below the scrolling file list. It uses your active mappings and shows GitHub actions for PRs or Markdown export for local reviews. Use the help shortcut for the full list when the sidebar is small.
+The changed-files sidebar shows just the active shortcut for opening the full shortcuts pane (by default, `<leader>r?`).
 
 ## GitHub drafts and updates
 
