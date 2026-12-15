@@ -3,6 +3,43 @@
 
 local M = {}
 
+function M.raw(args, opts, cb)
+    local cmd = vim.list_extend({ 'git' }, args)
+    local ok, handle = pcall(
+        vim.system,
+        cmd,
+        { cwd = opts.cwd, stdin = opts.stdin, timeout = opts.timeout or 60000 },
+        function(out)
+            vim.schedule(function()
+                cb(out)
+            end)
+        end
+    )
+    if not ok then
+        vim.schedule(function()
+            cb({ code = -1, stdout = '', stderr = tostring(handle) })
+        end)
+        return
+    end
+    return handle
+end
+
+function M.resolve(root, ref, cb)
+    M.run(
+        { 'rev-parse', '--verify', '--end-of-options', ref .. '^{commit}' },
+        { cwd = root, silent = true },
+        function(lines)
+            cb(lines and lines[1])
+        end
+    )
+end
+
+function M.empty_tree(root, cb)
+    M.raw({ 'hash-object', '-t', 'tree', '--stdin' }, { cwd = root, stdin = '' }, function(out)
+        cb(out.code == 0 and vim.trim(out.stdout) or nil)
+    end)
+end
+
 ---Run `git <args>` in `cwd` and call `cb(stdout_lines|nil)`.
 ---Non-zero exit calls `cb(nil)`; unless `opts.silent`, the git error is shown
 ---via vim.notify. Expected failures (e.g. `git show` on a file that does not
@@ -11,28 +48,22 @@ local M = {}
 ---@param opts { cwd?: string, silent?: boolean }
 ---@param cb fun(lines: string[]|nil)
 function M.run(args, opts, cb)
-    local cmd = vim.list_extend({ 'git' }, args)
-    vim.system(cmd, { text = true, cwd = opts.cwd }, function(out)
-        vim.schedule(function()
-            if out.code ~= 0 then
-                if not opts.silent then
-                    vim.notify(
-                        ('redline: git %s failed:\n%s'):format(table.concat(args, ' '), out.stderr or ''),
-                        vim.log.levels.ERROR
-                    )
-                end
-                cb(nil)
-                return
+    return M.raw(args, opts, function(out)
+        if out.code ~= 0 then
+            if not opts.silent then
+                vim.notify(
+                    ('redline: git %s failed:\n%s'):format(table.concat(args, ' '), out.stderr or ''),
+                    vim.log.levels.ERROR
+                )
             end
-            local stdout = out.stdout or ''
-            -- Split keeping empty interior lines; drop the single trailing
-            -- newline artifact so an empty file yields {}.
-            local lines = vim.split(stdout, '\n', { plain = true })
-            if lines[#lines] == '' then
-                table.remove(lines)
-            end
-            cb(lines)
-        end)
+            cb(nil)
+            return
+        end
+        local lines = vim.split((out.stdout or ''):gsub('\r\n', '\n'), '\n', { plain = true })
+        if lines[#lines] == '' then
+            table.remove(lines)
+        end
+        cb(lines)
     end)
 end
 
