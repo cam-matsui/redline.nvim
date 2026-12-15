@@ -12,18 +12,34 @@ local M = {}
 ---@param cb fun(stdout: string|nil, err: string|nil) err combines gh's stderr and the API response body
 function M.run(args, opts, cb)
     local cmd = vim.list_extend({ config.get().gh.cmd }, args)
-    vim.system(cmd, { text = true, cwd = opts.cwd, stdin = opts.stdin }, function(out)
+    local done = opts.quiet_activity and function() end
+        or require('redline.activity').begin(opts.activity or 'open', opts.label or 'Loading GitHub')
+    local ok, handle = pcall(
+        vim.system,
+        cmd,
+        { text = true, cwd = opts.cwd, stdin = opts.stdin, timeout = 30000 },
+        function(out)
+            vim.schedule(function()
+                done()
+                if out.code ~= 0 then
+                    -- gh api puts the HTTP status on stderr but the response body
+                    -- (with GitHub's actual error details) on stdout — keep both.
+                    local err = vim.trim((out.stderr or '') .. '\n' .. (out.stdout or ''))
+                    cb(nil, err, out)
+                    return
+                end
+                cb(out.stdout or '', nil, out)
+            end)
+        end
+    )
+    if not ok then
+        done()
         vim.schedule(function()
-            if out.code ~= 0 then
-                -- gh api puts the HTTP status on stderr but the response body
-                -- (with GitHub's actual error details) on stdout — keep both.
-                local err = vim.trim((out.stderr or '') .. '\n' .. (out.stdout or ''))
-                cb(nil, err)
-                return
-            end
-            cb(out.stdout or '')
+            cb(nil, tostring(handle))
         end)
-    end)
+        return
+    end
+    return handle
 end
 
 ---Run gh and JSON-decode stdout. Errors are reported via vim.notify unless
@@ -51,6 +67,9 @@ end
 ---@param cb fun(data: any|nil)
 function M.api(endpoint, opts, cb)
     local args = { 'api', endpoint }
+    if opts.host then
+        vim.list_extend(args, { '--hostname', opts.host })
+    end
     if opts.paginate then
         table.insert(args, '--paginate')
         table.insert(args, '--slurp')
@@ -126,7 +145,7 @@ function M.pr_view(selector, cwd, cb)
         'view',
         selector,
         '--json',
-        'number,title,url,baseRefName,headRefName,baseRefOid,headRefOid,author',
+        'id,number,title,url,baseRefName,headRefName,baseRefOid,headRefOid,author',
     }, { cwd = cwd }, cb)
 end
 
@@ -152,6 +171,8 @@ function M.pr_overview(selector, cwd, cb)
             'body',
             'baseRefName',
             'headRefName',
+            'headRefOid',
+            'baseRefOid',
             'additions',
             'deletions',
             'changedFiles',
@@ -161,8 +182,14 @@ function M.pr_overview(selector, cwd, cb)
             'commits',
             'statusCheckRollup',
             'comments',
+            'mergeStateStatus',
+            'labels',
+            'assignees',
+            'reviewRequests',
+            'latestReviews',
+            'closingIssuesReferences',
         }, ','),
-    }, { cwd = cwd }, cb)
+    }, { cwd = cwd, activity = 'metadata', label = 'Loading PR details and checks' }, cb)
 end
 
 local viewer_login = nil

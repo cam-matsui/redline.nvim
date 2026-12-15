@@ -52,6 +52,7 @@ function M.open(opts)
     end
     local win = vim.api.nvim_open_win(buf, true, win_config)
     vim.wo[win].wrap = true
+    vim.w[win].redline_modal = true
 
     local confirmed = false
     local function close()

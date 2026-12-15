@@ -39,7 +39,7 @@ local WIDTH = 84
 
 ---A tiny line/highlight accumulator so rendering reads top-to-bottom.
 local function builder()
-    local b = { lines = {}, marks = {} }
+    local b = { lines = {}, marks = {}, links = {} }
     ---Append a line; `spans` = { { col_start, col_end, hl }, ... } (col_end -1 = EOL).
     function b.add(text, spans)
         table.insert(b.lines, text or '')
@@ -77,8 +77,8 @@ end
 ---Glyph + highlight for a check-run conclusion/state.
 ---@return string glyph, string highlight
 local function check_style(status, conclusion)
-    local c = (conclusion or ''):upper()
-    local s = (status or ''):upper()
+    local c = type(conclusion) == 'string' and conclusion:upper() or ''
+    local s = type(status) == 'string' and status:upper() or ''
     if c == 'SUCCESS' then
         return '✓', hl.pass
     elseif
@@ -93,7 +93,7 @@ local function check_style(status, conclusion)
     elseif c == 'SKIPPED' or c == 'NEUTRAL' then
         return '○', hl.neutral
     elseif s == 'COMPLETED' then
-        return '✓', hl.pass -- completed with an unknown-but-not-failing conclusion
+        return '?', hl.neutral
     else
         return '●', hl.pending -- QUEUED / IN_PROGRESS / PENDING
     end
@@ -124,14 +124,70 @@ local function render(pr, width)
         { #head + pad, -1, badge_hl },
     })
 
-    local author = pr.author and pr.author.login or '?'
+    local author = type(pr.author) == 'table' and pr.author.login or '?'
     b.line(('@%s wants to merge %s → %s'):format(author, pr.headRefName or '?', pr.baseRefName or '?'), hl.meta)
     b.line(pr.url or '', hl.meta)
+    if pr.pinned then
+        local stale = pr.headRefOid ~= pr.pinned or pr.baseRefOid ~= pr.pinned_base
+        b.line(
+            'Reviewing ' .. pr.pinned:sub(1, 8) .. (stale and ' · comparison changed · :Review latest' or ''),
+            stale and hl.pending or hl.hash
+        )
+    end
+    if pr.sync_status then
+        b.line(pr.sync_status, hl.meta)
+    end
+    local labels, assigned, requested = {}, {}, {}
+    for _, label in ipairs(pr.labels or {}) do
+        labels[#labels + 1] = label.name
+    end
+    for _, actor in ipairs(pr.assignees or {}) do
+        assigned[#assigned + 1] = '@' .. actor.login
+    end
+    for _, actor in ipairs(pr.reviewRequests or {}) do
+        requested[#requested + 1] = actor.login or actor.slug or actor.name or '(reviewer)'
+    end
+    if #labels > 0 then
+        b.line('Labels: ' .. table.concat(labels, ', '), hl.meta)
+    end
+    if #assigned > 0 then
+        b.line('Assigned: ' .. table.concat(assigned, ', '), hl.meta)
+    end
+    if #requested > 0 then
+        b.line('Review requested: ' .. table.concat(requested, ', '), hl.meta)
+    end
+    if pr.mergeStateStatus then
+        b.line('Merge status: ' .. pr.mergeStateStatus:gsub('_', ' '), hl.meta)
+    end
+    if type(pr.stack) == 'table' then
+        section(b, ('Stack #%s · %s of %s'):format(pr.stack.number, pr.stack.position or '?', pr.stack.size), W)
+        b.line('Target: ' .. pr.stack.baseRefName, hl.meta)
+        for _, entry in ipairs(pr.stack.entries) do
+            local item = entry.pullRequest
+            if type(item) == 'table' then
+                local state = item.isDraft and 'DRAFT'
+                    or type(item.reviewDecision) == 'string' and item.reviewDecision
+                    or item.state
+                b.line(
+                    (' %s #%d %s · %s'):format(
+                        entry.position == pr.stack.position and '▸' or ' ',
+                        item.number,
+                        item.title,
+                        state
+                    )
+                )
+                b.links[#b.lines] = item.url
+            end
+        end
+        b.line('s  Open stack member', hl.meta)
+    elseif pr.stack == nil then
+        b.line(pr.stack_error or 'Loading stack…', hl.meta)
+    end
 
     -- Status line: review decision, mergeability, diffstat.
     local bits = {}
     local decision = pr.reviewDecision
-    if decision and decision ~= '' then
+    if type(decision) == 'string' and decision ~= '' then
         table.insert(bits, (decision:gsub('_', ' ')))
     end
     if pr.mergeable and pr.mergeable ~= 'UNKNOWN' then
@@ -160,17 +216,29 @@ local function render(pr, width)
         end
     end
 
+    if type(pr.latestReviews) == 'table' and #pr.latestReviews > 0 then
+        section(b, 'Latest reviews', W)
+        for _, review in ipairs(pr.latestReviews) do
+            local who = type(review.author) == 'table' and review.author.login or '?'
+            b.line(('@%s · %s'):format(who, review.state or 'unknown'), hl.meta)
+        end
+    end
     -- Checks.
-    local checks = pr.statusCheckRollup or {}
+    local checks = type(pr.statusCheckRollup) == 'table' and pr.statusCheckRollup or {}
     if #checks > 0 then
         section(b, ('Checks (%d)'):format(#checks), W)
         for _, c in ipairs(checks) do
             local glyph, ghl = check_style(c.status, c.conclusion or c.state)
             local name = c.name or c.context or c.workflowName or '(check)'
+            local url = c.detailsUrl or c.targetUrl
+            -- Keep full links out of visual truncation; gx uses the row map.
             if c.workflowName and c.name and c.workflowName ~= c.name then
                 name = c.workflowName .. ' / ' .. c.name
             end
-            b.add((' %s %s'):format(glyph, util.truncate(name, W - 3)), { { 0, 3, ghl } })
+            b.add((' %s %s'):format(glyph, util.truncate(name, W - 3)), { { 0, 1 + #glyph, ghl } })
+            if type(url) == 'string' and url ~= '' then
+                b.links[#b.lines] = url
+            end
         end
     end
 
@@ -213,16 +281,13 @@ local function render(pr, width)
         end
     end
 
-    return b.lines, b.marks
+    return b.lines, b.marks, b.links
 end
 
 ---Open the overview float for the given PR JSON.
 ---@param pr table
-local function show(pr)
-    -- Size content to the actual float width so nothing is clipped on narrow
-    -- terminals (the window has no horizontal scroll).
-    local content_w = math.max(40, math.min(WIDTH, vim.o.columns - 8))
-    local lines, marks = render(pr, content_w)
+function M.show(lines, marks, title)
+    local content_w = math.max(1, math.min(WIDTH, vim.o.columns - 8))
     local buf = vim.api.nvim_create_buf(false, true)
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
     for _, m in ipairs(marks) do
@@ -235,17 +300,17 @@ local function show(pr)
     vim.bo[buf].modifiable = false
     vim.bo[buf].filetype = 'redline-overview'
 
-    local width = content_w + 4
-    local height = math.min(#lines + 1, math.floor(vim.o.lines * 0.85))
+    local width = math.min(vim.o.columns - 2, content_w + 4)
+    local height = math.max(1, math.min(#lines + 1, vim.o.lines - 4, math.floor(vim.o.lines * 0.85)))
     local win = vim.api.nvim_open_win(buf, true, {
         relative = 'editor',
-        row = math.floor((vim.o.lines - height) / 2 - 1),
+        row = math.max(0, math.floor((vim.o.lines - height) / 2 - 1)),
         col = math.floor((vim.o.columns - width) / 2),
         width = width,
         height = height,
         style = 'minimal',
         border = 'rounded',
-        title = ' PR overview ',
+        title = title or ' Review overview ',
         title_pos = 'center',
     })
     -- Structured lines are pre-truncated to the content width; only free-form
@@ -254,6 +319,7 @@ local function show(pr)
     vim.wo[win].wrap = true
     vim.wo[win].linebreak = true
     vim.wo[win].cursorline = true
+    vim.w[win].redline_modal = true
 
     local function close()
         if vim.api.nvim_win_is_valid(win) then
@@ -274,25 +340,105 @@ local function show(pr)
             end)
         end,
     })
+    return buf, win
 end
 
----Fetch and display the overview for the active PR review session.
+---Fetch and display the overview for the active review session.
 function M.open()
     local session = require('redline.session').current
-    if not session or not session.pr then
-        vim.notify('redline: PR overview is only available during a PR review', vim.log.levels.WARN)
+    if not session then
         return
     end
-    local pr = session.pr
-    gh.pr_overview(tostring(pr.number), session.root, function(data)
-        if not data then
-            return -- gh.json already reported the error
+    local src, pr = session.source, session.pr
+    if not pr then
+        local git = require('redline.git')
+        local args = src.kind == 'range'
+                and { 'log', '--format=fuller', '--decorate', src.base_oid .. '..' .. src.head_oid, '--' }
+            or { 'show', '--no-patch', '--format=fuller', '--decorate', src.head_oid or 'HEAD', '--' }
+        git.run(args, { cwd = session.root, silent = true }, function(result)
+            if require('redline.session').current ~= session then
+                return
+            end
+            local lines = { src.title, '', ('%d changed files · %s'):format(#session.files, session.root), '' }
+            vim.list_extend(lines, result or { 'No commit details available' })
+            M.show(lines, {}, ' ' .. src.title .. ' ')
+        end)
+        return
+    end
+    local buf, win = M.show({ 'Loading PR details…' }, {}, ' PR overview ')
+    local meta, stack, stack_error
+    local generation, links = 0, {}
+    local function update()
+        if session.closed or not vim.api.nvim_win_is_valid(win) or not meta then
+            return
         end
-        if require('redline.session').current ~= session then
-            return -- session changed while loading
+        meta.stack, meta.stack_error = stack, stack_error
+        meta.pinned, meta.pinned_base, meta.sync_status = pr.head_oid, pr.base_oid, session.sync_status
+        local lines, marks, targets = render(meta, math.max(1, vim.api.nvim_win_get_width(win) - 3))
+        links = targets
+        local view = vim.api.nvim_win_call(win, vim.fn.winsaveview)
+        vim.bo[buf].modifiable = true
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+        vim.bo[buf].modifiable = false
+        vim.api.nvim_buf_clear_namespace(buf, ns, 0, -1)
+        for _, m in ipairs(marks) do
+            pcall(vim.hl.range, buf, ns, m[4], { m[1], m[2] }, { m[1], m[3] })
         end
-        show(data)
-    end)
+        vim.api.nvim_win_call(win, function()
+            vim.fn.winrestview(view)
+        end)
+    end
+    local function refresh()
+        generation = generation + 1
+        local request = generation
+        gh.pr_overview(pr.url, session.root, function(data)
+            if session.closed or request ~= generation or not vim.api.nvim_win_is_valid(win) then
+                return
+            end
+            if not data then
+                if not meta then
+                    vim.bo[buf].modifiable = true
+                    vim.api.nvim_buf_set_lines(buf, 0, -1, false, { 'PR details unavailable · R to retry' })
+                    vim.bo[buf].modifiable = false
+                end
+                return
+            end
+            meta = data
+            update()
+        end)
+        require('redline.github').stack(pr, function(result, err)
+            if request ~= generation then
+                return
+            end
+            stack, stack_error = result, err and 'Native stack information unavailable' or nil
+            update()
+        end)
+    end
+    vim.keymap.set('n', 'R', refresh, { buffer = buf, desc = 'Refresh PR details' })
+    vim.keymap.set('n', 's', function()
+        if type(stack) ~= 'table' then
+            return
+        end
+        local entries = vim.tbl_filter(function(e)
+            return type(e.pullRequest) == 'table'
+        end, stack.entries)
+        vim.ui.select(entries, {
+            prompt = 'Open PR from stack',
+            format_item = function(e)
+                return ('%d · #%d %s'):format(e.position, e.pullRequest.number, e.pullRequest.title)
+            end,
+        }, function(e)
+            if e then
+                vim.api.nvim_win_close(win, false)
+                require('redline.source.pr').start(e.pullRequest.url)
+            end
+        end)
+    end, { buffer = buf, desc = 'Open stack member' })
+    vim.keymap.set('n', 'gx', function()
+        local line = vim.api.nvim_get_current_line()
+        vim.ui.open(links[vim.api.nvim_win_get_cursor(win)[1]] or line:match('https?://%S+') or pr.url)
+    end, { buffer = buf, desc = 'Open details in browser' })
+    refresh()
 end
 
 -- Exposed for tests.
