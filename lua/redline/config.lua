@@ -4,6 +4,9 @@ local M = {}
 
 ---@class redline.KeymapConfig
 ---@field enabled boolean set to false to define all mappings yourself via <Plug>
+---@field brackets boolean install default review-pane bracket motions if unmapped
+---@field browse string
+---@field help string
 ---@field comment string
 ---@field suggest string
 ---@field edit string
@@ -40,6 +43,9 @@ local defaults = {
     diff = { style = 'subtle', word_highlight = true },
     keymaps = {
         enabled = true,
+        brackets = true,
+        browse = '<leader>rw',
+        help = '<leader>r?',
         comment = '<leader>rc',
         suggest = '<leader>rg',
         edit = '<leader>re',
@@ -111,6 +117,7 @@ function M.setup(opts)
     vim.validate('export.preamble', options.export.preamble, 'boolean')
     vim.validate('auto_refresh', options.auto_refresh, 'boolean')
     vim.validate('keymaps.enabled', options.keymaps.enabled, 'boolean')
+    vim.validate('keymaps.brackets', options.keymaps.brackets, 'boolean')
     vim.validate('gh.cmd', options.gh.cmd, 'string')
     if vim.g.loaded_redline then
         require('redline.command').install_defaults()

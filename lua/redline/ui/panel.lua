@@ -67,13 +67,14 @@ function M.setup(s)
         M.render(s)
     end)
     map('?', function()
-        require('redline.ui.overview').show({
+        local lines = {
             'Enter  Open file or toggle folder     h / l  Collapse / expand',
-            '[f / ]f  Previous / next matching file      v  Toggle viewed',
             '/  Search paths     m  CODEOWNERS     u  Unresolved',
             'd  Drafts     a  Clear filters     P  Overview     R  Refresh',
-            '•  Drafts     ◇  Unresolved threads     ✓  Viewed     q  Hide',
-        }, {}, ' Changed files · keys ')
+            'v  Toggle viewed     q  Hide     :Review help  All review shortcuts',
+            '•  Drafts     ◇  Unresolved threads     ✓  Viewed',
+        }
+        require('redline.ui.overview').show(lines, {}, ' Changed files · keys ')
     end)
     map('a', function()
         s.filter_path, s.filter_owned, s.only_unresolved, s.only_drafts = nil, false, false, false

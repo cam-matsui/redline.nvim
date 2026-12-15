@@ -156,6 +156,34 @@ local subcommands = {
     resolve = function()
         comments().resolve_at_cursor()
     end,
+    ['next-file'] = function()
+        session().next_file()
+    end,
+    ['prev-file'] = function()
+        session().prev_file()
+    end,
+    ['next-change'] = function()
+        require('redline.navigation').change(1)
+    end,
+    ['prev-change'] = function()
+        require('redline.navigation').change(-1)
+    end,
+    browse = function()
+        local s = need()
+        if not s then
+            return
+        end
+        if not s.pr or not s.pr.url then
+            return vim.notify('redline: this review has no GitHub PR')
+        end
+        local _, err = vim.ui.open(s.pr.url)
+        if err then
+            vim.notify('redline: ' .. err, vim.log.levels.WARN)
+        end
+    end,
+    help = function()
+        M.help()
+    end,
     next = function()
         comments().jump(1)
     end,
@@ -259,7 +287,60 @@ local mapping = {
     { 'Split', 'split', 'split' },
     { 'Files', 'files', 'files' },
     { 'Sync', 'sync', 'sync' },
+    { 'Browse', 'browse', 'browse' },
+    { 'Help', 'help', 'help' },
+    { 'NextFile', 'next-file', 'next_file' },
+    { 'PrevFile', 'prev-file', 'prev_file' },
+    { 'NextChange', 'next-change' },
+    { 'PrevChange', 'prev-change' },
 }
+
+function M.help()
+    local s = session().current
+    local wins = s and s.layout.right_win
+    local lines = { 'Active review shortcuts', '' }
+    local function collect()
+        local maps = {}
+        local function add(m)
+            local plug = (m.rhs or ''):match('^<Plug>%(Review(%w+)%)$')
+            if plug and not m.lhs:match('^<Plug>') and vim.fn.maparg(m.lhs, 'n') == m.rhs then
+                maps[plug] = maps[plug] or {}
+                local key = m.lhs:gsub('^ ', 'Space ')
+                table.insert(maps[plug], key)
+            end
+        end
+        for _, m in ipairs(vim.api.nvim_get_keymap('n')) do
+            add(m)
+        end
+        for _, m in ipairs(vim.api.nvim_buf_get_keymap(0, 'n')) do
+            add(m)
+        end
+        for _, spec in ipairs(mapping) do
+            local label, sub = spec[1], spec[2]
+            local keys = maps[label] or {}
+            if spec[1] == 'NextFile' or spec[1] == 'PrevFile' or spec[1] == 'NextChange' or spec[1] == 'PrevChange' then
+                local lhs = ({ NextFile = ']f', PrevFile = '[f', NextChange = ']c', PrevChange = '[c' })[label]
+                local map = vim.fn.maparg(lhs, 'n', false, true)
+                if
+                    map.desc == 'Redline: ' .. label or (sub:find('change', 1, true) and vim.wo.diff and not next(map))
+                then
+                    table.insert(keys, 1, lhs)
+                end
+            end
+            if s and not s.pr and vim.tbl_contains({ 'browse', 'submit', 'sync' }, sub) then
+                -- These commands only make sense for GitHub reviews.
+            else
+                lines[#lines + 1] = ('%-22s :Review %s'):format(#keys > 0 and table.concat(keys, ' / ') or '—', sub)
+            end
+        end
+    end
+    if wins and vim.api.nvim_win_is_valid(wins) then
+        vim.api.nvim_win_call(wins, collect)
+    else
+        collect()
+    end
+    require('redline.ui.overview').show(lines, {}, ' Redline · shortcuts ')
+end
 
 function M.setup_plug()
     for _, spec in ipairs(mapping) do
@@ -270,12 +351,6 @@ function M.setup_plug()
             end
         end, { silent = true, desc = '[review] ' .. sub })
     end
-    vim.keymap.set('n', '<Plug>(ReviewNextFile)', function()
-        session().next_file()
-    end)
-    vim.keymap.set('n', '<Plug>(ReviewPrevFile)', function()
-        session().prev_file()
-    end)
     vim.keymap.set(
         'x',
         '<Plug>(ReviewComment)',
@@ -317,8 +392,6 @@ function M.install_defaults()
     for _, spec in ipairs(mapping) do
         install('n', keys[spec[3]], spec[1], spec[2])
     end
-    install('n', keys.next_file, 'NextFile', 'next matching file')
-    install('n', keys.prev_file, 'PrevFile', 'previous matching file')
     install('x', keys.comment, 'Comment', 'comment on selected range')
     install('x', keys.suggest, 'Suggest', 'suggest a replacement')
 end
@@ -346,12 +419,15 @@ function M.apply_panel_keymaps(buf)
     map('P', subcommands.overview)
     map('R', subcommands.refresh)
     map('m', subcommands.mine)
-    map(']f', function()
-        session().next_file()
-    end)
-    map('[f', function()
-        session().prev_file()
-    end)
+    if require('redline.config').get().keymaps.brackets then
+        vim.api.nvim_buf_call(buf, function()
+            for key, name in pairs({ [']f'] = 'next-file', ['[f'] = 'prev-file' }) do
+                if vim.fn.maparg(key, 'n') == '' then
+                    map(key, subcommands[name])
+                end
+            end
+        end)
+    end
 end
 
 return M

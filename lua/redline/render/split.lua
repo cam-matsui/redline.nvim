@@ -202,6 +202,7 @@ local function word_span(old, new)
 end
 
 function M.draw(s)
+    require('redline.navigation').update(s)
     local l, f = s.layout, s.shown
     if not f or not valid(l.right_win) then
         return
@@ -292,6 +293,13 @@ function M.draw(s)
         end
     end
     f.live, f.edits = live, edits
+    f.change_inputs = api.nvim_buf_line_count(buf) <= 15000
+            and {
+                tick = api.nvim_buf_get_changedtick(buf),
+                author = author_hunks,
+                edits = edits,
+            }
+        or nil
     local thread_ui = require('redline.ui.threads')
     for _, mark in ipairs(thread_ui.marks(s, 'RIGHT', buf, win)) do
         marks[#marks + 1] = mark
@@ -434,6 +442,7 @@ function M.open(s)
                 local showing = valid(l.right_win) and api.nvim_win_get_buf(l.right_win) == l.right_buf
                 if not showing and valid(s.layout.left_win) then
                     close_left(s)
+                    require('redline.navigation').update(s)
                 end
                 if
                     not showing
@@ -649,6 +658,7 @@ function M.toggle(s)
 end
 
 function M.close(s, tab_gone)
+    require('redline.navigation').update(s)
     local l = s.layout or {}
     if s.group then
         pcall(api.nvim_del_augroup_by_id, s.group)
