@@ -223,6 +223,14 @@ function M.plan(data, state)
                 proposal = vim.deepcopy(p),
             })
         elseif p.body ~= owned.body then
+            if state.comments[owned.id].viewerCanUpdate == false then
+                return {
+                    kind = 'CONFLICT',
+                    key = key,
+                    path = p.path,
+                    reason = 'GitHub no longer allows editing the draft in ' .. p.path,
+                }
+            end
             return {
                 kind = 'UPDATE_COMMENT',
                 action = 'update',

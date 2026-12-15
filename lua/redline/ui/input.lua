@@ -37,7 +37,7 @@ function M.open(opts)
         relative = 'cursor',
         row = 1,
         col = 0,
-        width = math.min(80, math.max(40, vim.o.columns - 20)),
+        width = math.max(1, math.min(80, vim.o.columns - 4)),
         height = math.min(height, 20),
         style = 'minimal',
         border = 'rounded',
@@ -49,6 +49,9 @@ function M.open(opts)
         win_config.win = opts.anchor.win
         win_config.bufpos = { opts.anchor.line - 1, 0 }
         win_config.row = opts.anchor.below + 1
+    end
+    if win_config.width >= 30 then
+        win_config.footer, win_config.footer_pos = ' Ctrl-s Confirm · q Cancel ', 'center'
     end
     local win = vim.api.nvim_open_win(buf, true, win_config)
     vim.wo[win].wrap = true

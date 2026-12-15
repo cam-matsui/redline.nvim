@@ -628,6 +628,31 @@ function M.manual(s, c)
     end
 end
 
+function M.edit(s, c, body, done)
+    local w = writer(s)
+    local key = c.sync_key
+    local current = key and w.data.wanted[key]
+    local owned = key and w.data.owned[key]
+    if not current or current.body ~= c.body or (c.remote_id and (not owned or owned.id ~= c.remote_id)) then
+        return vim.notify('redline: local draft changed; reopen the comment', vim.log.levels.WARN)
+    end
+    if current.generated then
+        M.explain(s, c, body)
+    else
+        local draft = vim.deepcopy(current)
+        draft.body, draft.sync_key = body, key
+        M.manual(s, draft)
+    end
+    if done and not w.error then
+        w.after = w.after or {}
+        w.after[#w.after + 1] = function(ok)
+            if ok and not s.closed then
+                done()
+            end
+        end
+    end
+end
+
 function M.explain(s, c, body)
     local w = writer(s)
     local p = c.sync_key and w.data.wanted[c.sync_key]
