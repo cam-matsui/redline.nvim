@@ -2,6 +2,9 @@
 -- Provides globals describe/it/eq; exits non-zero on any failure.
 
 vim.opt.runtimepath:prepend(vim.fn.getcwd())
+-- Never read or write the developer's actual review journals or worktrees.
+local storage = vim.fn.tempname()
+vim.env.XDG_STATE_HOME, vim.env.XDG_DATA_HOME = storage .. '/state', storage .. '/data'
 
 local failures = {}
 local total = 0
@@ -48,4 +51,5 @@ for _, file in ipairs(files) do
 end
 
 io.write(('\n%d tests, %d failures\n'):format(total, #failures))
+vim.fn.delete(storage, 'rf')
 os.exit(#failures == 0 and 0 or 1)

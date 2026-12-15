@@ -37,6 +37,7 @@ describe('historical workspaces', function()
         assert(src, err)
         eq(first, src.head_oid)
         assert(src.workspace.root ~= dir)
+        eq(vim.uv.fs_realpath(src.workspace.root), src.workspace.root)
         eq(first, repo(src.workspace.root, 'rev-parse', 'HEAD'))
         local files, loaded, a, b, h
         src.list_files(function(f)

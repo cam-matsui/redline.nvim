@@ -15,6 +15,8 @@ end
 local function change(s, c)
     if s.pr then
         require('redline.sync').manual(s, c)
+    else
+        require('redline.local_review').persist(s)
     end
     session.redraw(s)
 end
@@ -23,8 +25,14 @@ local function create(s, c)
     if s.closed then
         return
     end
-    c.id, c.state, c.kind = s.next_comment_id, 'draft', c.kind or 'comment'
+    c.id, c.state, c.kind = s.next_comment_id, c.state or 'draft', c.kind or 'comment'
     s.next_comment_id = s.next_comment_id + 1
+    if not s.pr then
+        c.local_thread = c.local_thread or c.id
+        if not c.digest then
+            require('redline.local_review').anchor(s, c)
+        end
+    end
     s.comments[#s.comments + 1] = c
     change(s, c)
 end
@@ -163,12 +171,14 @@ function M.remove(s, c)
     end
     if s.pr then
         require('redline.sync').remove(s, c)
+    else
+        require('redline.local_review').persist(s)
     end
     session.redraw(s)
 end
 
-function M.edit_at_cursor()
-    local c, s = required(), session.current
+function M.edit_at_cursor(selected)
+    local c, s = selected or required(), session.current
     if not c then
         return
     end
@@ -209,8 +219,8 @@ function M.edit_at_cursor()
     })
 end
 
-function M.delete_at_cursor()
-    local c, s = required(), session.current
+function M.delete_at_cursor(selected)
+    local c, s = selected or required(), session.current
     if not c then
         return
     end
@@ -236,19 +246,21 @@ end
 
 function M.reply_at_cursor()
     local ctx, c = context(), M.at_cursor()
-    if not ctx or not c or not c.remote or not c.remote.thread_id or c.viewer_can_reply == false then
-        vim.notify('redline: no replyable GitHub thread under cursor')
+    if not ctx or not c then
+        vim.notify('redline: no discussion under cursor; try :Review list')
         return
     end
     M.reply(c, ctx.session)
 end
 
 function M.reply(c, s)
-    if not c.remote or not c.remote.thread_id or c.viewer_can_reply == false then
+    local thread = c.remote and c.remote.thread_id or c.pending_thread or c.reply_to
+    if s.pr and (not thread or c.viewer_can_reply == false) then
+        vim.notify('redline: this thread is not available for replies')
         return
     end
     require('redline.ui.input').open({
-        title = ' Reply to @' .. c.remote.author .. ' ',
+        title = c.remote and (' Reply to @' .. c.remote.author .. ' ') or ' Reply to discussion ',
         on_confirm = function(lines)
             local body = table.concat(lines, '\n')
             if vim.trim(body) ~= '' then
@@ -259,16 +271,30 @@ function M.reply(c, s)
                     start_line = c.start_line,
                     subject_type = c.subject_type,
                     body = body,
-                    reply_to = c.remote.thread_id,
+                    reply_to = thread,
+                    local_thread = not s.pr and (c.local_thread or c.id) or nil,
+                    digest = c.digest,
+                    state = not s.pr and c.state or nil,
+                    is_resolved = c.is_resolved,
                 })
             end
         end,
     })
 end
 
-function M.resolve_at_cursor()
-    local c, s = required(), session.current
-    if not c or not s.pr or not c.remote or not c.remote.thread_id then
+function M.resolve_at_cursor(selected)
+    local c, s = selected or required(), session.current
+    if c and not s.pr then
+        local resolved = not c.is_resolved
+        for _, item in ipairs(s.comments) do
+            if (item.local_thread or item.id) == (c.local_thread or c.id) then
+                item.is_resolved = resolved
+            end
+        end
+        change(s, c)
+        return
+    end
+    if not c or not c.remote or not c.remote.thread_id then
         return
     end
     if c.is_resolved and not c.viewer_can_unresolve or not c.is_resolved and not c.viewer_can_resolve then
@@ -313,9 +339,26 @@ function M.ordered(s, predicate)
         if (a.line or 0) ~= (b.line or 0) then
             return (a.line or 0) < (b.line or 0)
         end
+        if type(a.id) == 'number' and type(b.id) == 'number' then
+            return a.id < b.id
+        end
         return tostring(a.id) < tostring(b.id)
     end)
     return list
+end
+
+local function read_discussion(s, choice)
+    local lines, thread = {}, require('redline.ui.threads')
+    local same = M.ordered(s, function(c)
+        return thread._thread_key(c) == thread._thread_key(choice)
+    end)
+    table.sort(same, thread._thread_order)
+    for _, c in ipairs(same) do
+        lines[#lines + 1] = c.remote and '@' .. c.remote.author or 'You'
+        vim.list_extend(lines, vim.split(c.body, '\n', { plain = true }))
+        lines[#lines + 1] = ''
+    end
+    require('redline.ui.overview').show(lines, {}, ' Discussion ')
 end
 
 function M.goto_comment(c)
@@ -325,7 +368,7 @@ function M.goto_comment(c)
     end
     if c.is_outdated or c.state == 'outdated' or c.subject_type == 'FILE' then
         local options = { 'Read discussion' }
-        if c.remote and c.viewer_can_reply then
+        if not s.pr or c.viewer_can_reply or c.pending_thread then
             options[2] = 'Reply'
         end
         vim.ui.select(
@@ -335,7 +378,7 @@ function M.goto_comment(c)
                 if choice == 'Reply' then
                     M.reply(c, s)
                 elseif choice then
-                    require('redline.ui.overview').show(vim.split(c.body, '\n', { plain = true }), {}, ' Discussion ')
+                    read_discussion(s, c)
                 end
             end
         )
@@ -388,7 +431,7 @@ function M.pick()
     vim.ui.select(M.ordered(s), {
         prompt = 'Review discussions',
         format_item = function(c)
-            local badge = c.is_outdated and '[outdated] '
+            local badge = (c.is_outdated or c.state == 'outdated') and '[outdated] '
                 or c.is_resolved and '[resolved] '
                 or c.kind == 'suggestion' and '[suggestion] '
                 or ''
@@ -396,7 +439,26 @@ function M.pick()
         end,
     }, function(choice)
         if choice and not s.closed then
-            M.goto_comment(choice)
+            local options =
+                { 'Open', 'Read discussion', 'Reply', 'Edit', 'Delete', choice.is_resolved and 'Reopen' or 'Resolve' }
+            vim.ui.select(options, { prompt = choice.path }, function(action)
+                if not action or s.closed or session.current ~= s then
+                    return
+                end
+                if action == 'Open' then
+                    M.goto_comment(choice)
+                elseif action == 'Reply' then
+                    M.reply(choice, s)
+                elseif action == 'Edit' then
+                    M.edit_at_cursor(choice)
+                elseif action == 'Delete' then
+                    M.delete_at_cursor(choice)
+                elseif action == 'Read discussion' then
+                    read_discussion(s, choice)
+                else
+                    M.resolve_at_cursor(choice)
+                end
+            end)
         end
     end)
 end
@@ -421,6 +483,9 @@ function M.remap(s, done)
     local function step()
         local path = table.remove(queue)
         if not path then
+            if next(paths) then
+                require('redline.local_review').persist(s)
+            end
             done()
             return
         end

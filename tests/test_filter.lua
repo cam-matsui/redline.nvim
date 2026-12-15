@@ -28,8 +28,23 @@ describe('session.visible_indices', function()
         eq({ 1, 2 }, session.visible_indices(s))
     end)
 
-    it('never yields an empty panel: falls back to all files', function()
+    it('does not navigate to hidden files when nothing matches', function()
         local s = fake({ 'a', 'b' }, { z = true }, true)
-        eq({ 1, 2 }, session.visible_indices(s))
+        eq({}, session.visible_indices(s))
+    end)
+
+    it('combines path, pending and unresolved filters and counts local threads once', function()
+        local s = fake({ 'abc', 'abc2', 'def' }, nil, false)
+        s.filter_path, s.only_unresolved, s.only_drafts = 'ABC', true, true
+        s.comments = {
+            { path = 'abc', state = 'draft', local_thread = 1 },
+            { path = 'abc', state = 'draft', local_thread = 1 },
+            { path = 'abc2', state = 'draft', local_thread = 2, is_resolved = true },
+            { path = 'def', state = 'pending', pending_thread = 'T' },
+        }
+        local indexes, counts = session.visible_indices(s)
+        eq({ 1 }, indexes)
+        eq(1, counts.abc.unresolved)
+        eq(2, counts.abc.draft)
     end)
 end)

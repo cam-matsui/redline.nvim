@@ -110,6 +110,7 @@ function M.start(source, root, opts)
             return
         end
         s.files = files
+        require('redline.local_review').attach(s)
         renderer().open(s)
         M.tabs[s.layout.tabpage] = s
         if s.pr then
@@ -184,18 +185,32 @@ function M.goto_file(i, cb, s, focus, reuse)
 end
 
 function M.visible_indices(s)
+    local counts, seen_threads = {}, {}
+    for _, c in ipairs(s.comments or {}) do
+        local count = counts[c.path] or { draft = 0, unresolved = 0 }
+        local id = c.remote and c.remote.thread_id or c.pending_thread or c.local_thread
+        if id and not c.is_resolved and not c.is_outdated and c.state ~= 'outdated' and not seen_threads[id] then
+            count.unresolved = count.unresolved + 1
+            seen_threads[id] = true
+        end
+        if not c.is_resolved and (c.state == 'draft' or c.state == 'pending') then
+            count.draft = count.draft + 1
+        end
+        counts[c.path] = count
+    end
     local out = {}
     for i, e in ipairs(s.files) do
-        if not s.filter_owned or not s.owned or s.owned[e.path] then
+        local count = counts[e.path]
+        if
+            (not s.filter_owned or not s.owned or s.owned[e.path])
+            and (not s.filter_path or e.path:lower():find(s.filter_path:lower(), 1, true))
+            and (not s.only_unresolved or count and count.unresolved > 0)
+            and (not s.only_drafts or count and count.draft > 0)
+        then
             out[#out + 1] = i
         end
     end
-    if #out == 0 then
-        for i = 1, #s.files do
-            out[i] = i
-        end
-    end
-    return out
+    return out, counts
 end
 
 local function step(delta)
@@ -207,7 +222,7 @@ local function step(delta)
     if #visible == 0 then
         return
     end
-    local current = 1
+    local current = delta > 0 and 0 or 1
     for i, index in ipairs(visible) do
         if index == s.file_index then
             current = i

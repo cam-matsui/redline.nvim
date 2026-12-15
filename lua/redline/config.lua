@@ -25,7 +25,7 @@ local M = {}
 ---@field view 'inline'|'split' initial review view
 ---@field default_base string|nil base ref for `:Review branch`; nil auto-detects origin/HEAD
 ---@field panel { position: 'left'|'right', width: integer }
----@field keymaps redline.KeymapConfig buffer-local mappings, only set in review buffers
+---@field keymaps redline.KeymapConfig leader mappings, active only in review tabs
 ---@field export { destination: 'buffer'|'register'|string, preamble: boolean } where `:Review export` writes (a relative file path resolves against the repo root); `preamble` prepends agent-facing instructions
 ---@field auto_refresh boolean re-read the working tree when Neovim regains focus (agent-review loop)
 ---@field gh { cmd: string } gh CLI executable
@@ -43,10 +43,10 @@ local defaults = {
         edit = '<leader>re',
         delete = '<leader>rD',
         reply = '<leader>rr',
-        next_comment = ']C',
-        prev_comment = '[C',
-        next_file = ']f',
-        prev_file = '[f',
+        next_comment = '<leader>r]',
+        prev_comment = '<leader>r[',
+        next_file = '<leader>rn',
+        prev_file = '<leader>rp',
         open_file = '<leader>rb',
         export = '<leader>rX',
         submit = '<leader>rs',
@@ -81,7 +81,7 @@ local function warn_unknown(user, reference, prefix)
         return
     end
     for key, value in pairs(user) do
-        if reference[key] == nil then
+        if reference[key] == nil and prefix .. key ~= 'default_base' then
             vim.notify(
                 ('redline: unknown config option %q — ignored (typo?)'):format(prefix .. key),
                 vim.log.levels.WARN

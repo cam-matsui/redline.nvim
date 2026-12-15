@@ -51,7 +51,12 @@ local function prepare(root, oid, key, common, cb)
                         if actual ~= common then
                             finish(nil, 'Review worktree belongs to a different repository: ' .. path)
                         else
-                            finish({ root = path, head_oid = oid, managed = true, key = identity })
+                            finish({
+                                root = vim.uv.fs_realpath(path) or path,
+                                head_oid = oid,
+                                managed = true,
+                                key = identity,
+                            })
                         end
                     end)
                 end

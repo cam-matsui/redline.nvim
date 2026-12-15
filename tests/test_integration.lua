@@ -124,6 +124,78 @@ describe('worktree review (integration)', function()
         eq(nil, session_mod.current)
     end)
 
+    it('persists local threads, reopens resolved feedback, and quarantines stale anchors', function()
+        local dir, previous = make_repo(), vim.fn.getcwd()
+        vim.cmd.cd(vim.fn.fnameescape(dir))
+        local function open()
+            require('redline.source.worktree').create(dir, function(src)
+                session_mod.start(src, dir)
+            end)
+            wait_for(function()
+                return session_mod.current and session_mod.current.shown
+            end, 'opening review')
+            local s = session_mod.current
+            session_mod.goto_file(2)
+            wait_for(function()
+                return s.shown.entry.path == 'keep.txt'
+            end, 'opening file')
+            return s
+        end
+        local comments, composer = require('redline.comments'), require('redline.ui.input')
+        local s = open()
+        local original = composer.open
+        local message = 'First question'
+        composer.open = function(opts)
+            opts.on_confirm({ message })
+        end
+        local ok, err = pcall(function()
+            comments.add(2, 2)
+            message = 'Follow-up'
+            comments.reply(s.comments[1], s)
+            message = 'File note'
+            comments.add(nil, nil, true)
+        end)
+        composer.open = original
+        assert(ok, err)
+        eq(3, #s.comments)
+        require('redline.ui.overview').open()
+        wait_for(function()
+            return vim.w.redline_modal
+        end, 'local overview')
+        local overview = vim.api.nvim_buf_get_lines(0, 0, -1, false)
+        assert(overview[2]:find('0/3 viewed', 1, true) and overview[2]:find('3 comments', 1, true))
+        assert(overview[#overview]:find('new.txt', 1, true))
+        vim.api.nvim_win_set_cursor(0, { #overview, 0 })
+        vim.api.nvim_feedkeys(vim.keycode('<CR>'), 'xt', false)
+        wait_for(function()
+            return s.shown.entry.path == 'new.txt'
+        end, 'jump from overview')
+        eq(1, s.comments[2].local_thread)
+        comments.resolve_at_cursor(s.comments[2])
+        eq(true, s.comments[1].is_resolved)
+        local md = require('redline.export').render(s)
+        assert(md:find('File note') and not md:find('First question'))
+        session_mod.stop()
+        s = open()
+        eq(4, s.next_comment_id)
+        eq(true, s.comments[2].is_resolved)
+        eq('draft', s.comments[1].state)
+        comments.resolve_at_cursor(s.comments[1])
+        assert(require('redline.export').render(s):find('First question'))
+        local buf = s.layout.right_buf
+        session_mod.stop()
+        vim.api.nvim_buf_delete(buf, { force = true })
+        vim.fn.writefile({ 'first', 'different' }, dir .. '/keep.txt')
+        s = open()
+        eq('outdated', s.comments[1].state)
+        eq('outdated', s.comments[2].state)
+        eq('draft', s.comments[3].state)
+        eq(nil, session_mod.display(s, s.comments[1]))
+        session_mod.stop()
+        vim.cmd.cd(vim.fn.fnameescape(previous))
+        vim.fn.delete(dir, 'rf')
+    end)
+
     it('reuses an existing modified normal buffer without leaking virtual lines into the original tab', function()
         local dir = make_repo()
         local previous = vim.fn.getcwd()

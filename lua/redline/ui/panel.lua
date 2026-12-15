@@ -19,6 +19,9 @@ function M.setup(s)
     local wo = vim.wo[l.panel_win]
     wo.number, wo.relativenumber, wo.signcolumn, wo.foldcolumn = false, false, 'no', '0'
     wo.cursorline, wo.wrap, wo.winbar = true, false, ''
+    if not require('redline.config').get().keymaps.enabled then
+        return
+    end
     require('redline.command').apply_panel_keymaps(l.panel_buf)
     local function map(lhs, fn)
         vim.keymap.set('n', lhs, fn, { buffer = l.panel_buf, silent = true })
@@ -63,6 +66,15 @@ function M.setup(s)
         s.only_drafts = not s.only_drafts
         M.render(s)
     end)
+    map('?', function()
+        require('redline.ui.overview').show({
+            'Enter  Open file or toggle folder     h / l  Collapse / expand',
+            '[f / ]f  Previous / next matching file      v  Toggle viewed',
+            '/  Search paths     m  CODEOWNERS     u  Unresolved',
+            'd  Drafts     a  Clear filters     P  Overview     R  Refresh',
+            '•  Drafts     ◇  Unresolved threads     ✓  Viewed     q  Hide',
+        }, {}, ' Changed files · keys ')
+    end)
     map('a', function()
         s.filter_path, s.filter_owned, s.only_unresolved, s.only_drafts = nil, false, false, false
         M.render(s)
@@ -95,53 +107,41 @@ function M.render(s)
     local width = math.max(1, api.nvim_win_get_width(win) - 1)
     local active = s.shown and s.shown.entry.path
     local view = api.nvim_win_call(win, vim.fn.winsaveview)
-    local counts, seen_threads = {}, {}
-    for _, c in ipairs(s.comments) do
-        local count = counts[c.path] or { draft = 0, unresolved = 0 }
-        local id = c.remote and c.remote.thread_id
-        if id and not c.is_resolved and not c.is_outdated and not seen_threads[id] then
-            count.unresolved = count.unresolved + 1
-            seen_threads[id] = true
-        end
-        if c.state == 'draft' or c.state == 'pending' then
-            count.draft = count.draft + 1
-        end
-        counts[c.path] = count
-    end
+    local indices, counts = require('redline.session').visible_indices(s)
     local root = tree()
     local added, removed, viewed, visible = 0, 0, 0, 0
-    for _, i in ipairs(require('redline.session').visible_indices(s)) do
+    for _, i in ipairs(indices) do
         local e = s.files[i]
         local t, prefix, label = root, '', nil
-        local count = counts[e.path]
-        if
-            (not s.filter_path or e.path:lower():find(s.filter_path:lower(), 1, true))
-            and (not s.only_unresolved or count and count.unresolved > 0)
-            and (not s.only_drafts or count and count.draft > 0)
-        then
-            for part in e.path:gmatch('[^/]+') do
-                if label then
-                    prefix = prefix .. label .. '/'
-                    t.groups[label] = t.groups[label] or tree()
-                    t = t.groups[label]
-                    t.dir = prefix
-                end
-                label = part
+        for part in e.path:gmatch('[^/]+') do
+            if label then
+                prefix = prefix .. label .. '/'
+                t.groups[label] = t.groups[label] or tree()
+                t = t.groups[label]
+                t.dir = prefix
             end
-            t.files[#t.files + 1] = { index = i, label = label or e.path }
-            added, removed = added + e.additions, removed + e.deletions
-            visible = visible + 1
-            if s.viewed and s.viewed[e.path] then
-                viewed = viewed + 1
-            end
+            label = part
+        end
+        t.files[#t.files + 1] = { index = i, label = label or e.path }
+        added, removed = added + e.additions, removed + e.deletions
+        visible = visible + 1
+        if s.viewed and s.viewed[e.path] then
+            viewed = viewed + 1
         end
     end
     local lines = {
         util.truncate(' ' .. s.source.title, width),
         util.truncate((' %d/%d viewed · +%d −%d'):format(viewed, visible, added, removed), width),
-        '',
+        util.truncate(
+            ' ? keys'
+                .. (s.only_drafts and '  • drafts' or '')
+                .. (s.only_unresolved and '  ◇ open' or '')
+                .. (s.filter_owned and '  mine' or '')
+                .. (s.filter_path and s.filter_path ~= '' and '  /' .. s.filter_path or ''),
+            width
+        ),
     }
-    local rowmap, styles = {}, { [1] = 'RedlineTitle', [2] = 'RedlinePanelMeta' }
+    local rowmap, styles = {}, { [1] = 'RedlineTitle', [2] = 'RedlinePanelMeta', [3] = 'RedlinePanelMeta' }
     local function emit(text, row, hl)
         lines[#lines + 1] = util.truncate(text:gsub('[\r\n\t]', ' '), width)
         rowmap[#lines], styles[#lines] = row, hl
@@ -182,7 +182,7 @@ function M.render(s)
     end
     visit(root, '')
     if visible == 0 then
-        emit(' No matching changes', nil, 'RedlinePanelMeta')
+        emit(' No matches · a clears filters', nil, 'RedlinePanelMeta')
     end
     if s.sync_status then
         emit('', nil)

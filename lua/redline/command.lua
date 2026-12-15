@@ -317,6 +317,8 @@ function M.install_defaults()
     for _, spec in ipairs(mapping) do
         install('n', keys[spec[3]], spec[1], spec[2])
     end
+    install('n', keys.next_file, 'NextFile', 'next matching file')
+    install('n', keys.prev_file, 'PrevFile', 'previous matching file')
     install('x', keys.comment, 'Comment', 'comment on selected range')
     install('x', keys.suggest, 'Suggest', 'suggest a replacement')
 end
