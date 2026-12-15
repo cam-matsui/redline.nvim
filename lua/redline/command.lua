@@ -168,6 +168,12 @@ local subcommands = {
     export = function(cmd)
         require('redline.export').export(cmd.fargs[2])
     end,
+    ['export-patch'] = function()
+        local s = need()
+        if s then
+            require('redline.patch').open(s)
+        end
+    end,
     submit = function()
         require('redline.gh').submit_review()
     end,

@@ -31,7 +31,17 @@ local function fingerprint(state)
     local fields = { state.review and state.review.id or '', state.review and state.review.body or '' }
     for _, id in ipairs(keys) do
         local c = state.comments[id]
-        vim.list_extend(fields, { id, c.body, c.updatedAt or '' })
+        vim.list_extend(fields, {
+            id,
+            c.body,
+            c.updatedAt or '',
+            c.path or '',
+            c.startLine or '',
+            c.line or '',
+            c.subjectType or '',
+            c.outdated or false,
+            type(c.replyTo) == 'table' and c.replyTo.id or '',
+        })
     end
     return vim.fn.sha256(vim.json.encode(fields))
 end
@@ -42,10 +52,35 @@ end
 
 local function post(s, state, event, body)
     local w = s.writer
+    local generation = w.generation
+    local function guard(waited, ready)
+        local function changed()
+            return s.closed or generation ~= w.generation or unsaved(s) or w.error
+        end
+        if changed() then
+            return ready(false, 'Review changed; reopen the preview')
+        end
+        if not waited then
+            return ready(true)
+        end
+        github.pending(s.pr, function(now, err)
+            if
+                not now
+                or changed()
+                or sync.fence(w, now)
+                or now.viewer.id ~= state.viewer.id
+                or fingerprint(now) ~= fingerprint(state)
+            then
+                return ready(false, err or 'Pending review changed while queued; reopen the preview')
+            end
+            ready(true)
+        end)
+    end
     local function submit(review)
         w.data.review = review.id
         w.data.viewer = state.viewer.id
-        w.data.in_flight = { action = 'submit', id = review.id, body = body, event = event }
+        local batch = vim.deepcopy(w.data.wanted)
+        w.data.in_flight = { action = 'submit', id = review.id, body = body, event = event, batch = batch }
         if not sync.persist(w) then
             w.busy = false
             return
@@ -56,7 +91,7 @@ local function post(s, state, event, body)
             { pullRequestReviewId = review.id, event = event, body = body },
             function(result, err, unknown)
                 w.busy = false
-                if not result or result.state == 'PENDING' or result.id ~= review.id then
+                if not result or result.state ~= sync.verdict_states[event] or result.id ~= review.id then
                     if not unknown and not result then
                         w.data.in_flight = nil
                         sync.persist(w)
@@ -64,10 +99,16 @@ local function post(s, state, event, body)
                     sync.redraw(w, err or 'Submission not confirmed; verify on GitHub', true)
                     return
                 end
-                sync.mark_submitted(w)
+                if not sync.mark_submitted(w, batch) then
+                    return
+                end
                 sync.redraw(w, 'Review submitted')
                 require('redline.session').reload_threads(s)
-            end
+                if w.generation ~= generation then
+                    sync.retry(s)
+                end
+            end,
+            guard
         )
     end
     if state.review then
@@ -99,7 +140,7 @@ local function post(s, state, event, body)
                 report(err or 'Pending review not confirmed at the reviewed commit')
                 return
             end
-            if next(w.data.saved) or unsaved(s) then
+            if s.closed or generation ~= w.generation or next(w.data.saved) or unsaved(s) then
                 w.busy = false
                 w.data.review, w.data.in_flight = review.id, nil
                 sync.persist(w)
@@ -107,12 +148,14 @@ local function post(s, state, event, body)
                 report('A file changed; reopen the submission preview')
                 return
             end
+            state.review = { id = review.id, body = '' }
             submit(review)
-        end
+        end,
+        guard
     )
 end
 
-local function decide(s, state)
+local function decide(s, state, preview_generation)
     local w = s.writer
     local options = { 'COMMENT' }
     if not state.author or state.viewer.login ~= state.author.login then
@@ -128,17 +171,27 @@ local function decide(s, state)
             initial = vim.split(initial, '\n', { plain = true }),
             on_confirm = function(lines)
                 local body = table.concat(lines, '\n')
-                if event ~= 'APPROVE' and vim.trim(body) == '' and not next(state.comments) then
-                    report('Enter a review summary when there are no comments')
+                if
+                    vim.trim(body) == ''
+                    and (event == 'REQUEST_CHANGES' or (event == 'COMMENT' and not next(state.comments)))
+                then
+                    report('Enter a summary for this verdict')
                     return
                 end
-                if w.busy or w.scheduled then
+                if w.busy or w.scheduled or w.generation ~= preview_generation then
                     report('Synchronization changed; reopen the preview')
                     return
                 end
                 if
                     vim.fn.confirm(
-                        ('Publish %s with %d pending comments?'):format(event, vim.tbl_count(state.comments)),
+                        ('Publish %s as @%s at %s with %d pending comments?\n%d local-only files excluded.\n\n%s'):format(
+                            event,
+                            state.viewer.login,
+                            s.pr.head_oid:sub(1, 8),
+                            vim.tbl_count(state.comments),
+                            vim.tbl_count(w.data.blocked),
+                            body
+                        ),
                         '&Publish\n&Cancel',
                         2
                     ) ~= 1
@@ -161,7 +214,12 @@ local function decide(s, state)
                             return
                         end
                         local problem = blocked(s, now)
-                        if problem or now.viewer.id ~= state.viewer.id or fingerprint(now) ~= fingerprint(state) then
+                        if
+                            problem
+                            or w.generation ~= preview_generation
+                            or now.viewer.id ~= state.viewer.id
+                            or fingerprint(now) ~= fingerprint(state)
+                        then
                             w.busy = false
                             report(problem or 'Pending review changed; reopen the preview')
                             return
@@ -210,12 +268,27 @@ function M.start(s)
                 ('%d pending GitHub comments · %s'):format(vim.tbl_count(state.comments), s.pr.head_oid:sub(1, 8)),
                 '',
             }
+            local preview_generation = s.writer.generation
+            if state.review and state.review.body and state.review.body ~= '' then
+                vim.list_extend(lines, vim.split(state.review.body, '\n', { plain = true }))
+                lines[#lines + 1] = ''
+            end
             local ordered = vim.tbl_values(state.comments)
             table.sort(ordered, function(a, b)
                 return (a.path or '') .. a.id < (b.path or '') .. b.id
             end)
             for _, c in ipairs(ordered) do
-                lines[#lines + 1] = ('%s:%s'):format(c.path or 'Review', c.line ~= vim.NIL and c.line or 'file')
+                local first = type(c.startLine) == 'number' and c.startLine .. '–' or ''
+                local badge = type(c.replyTo) == 'table' and ' · reply' or ''
+                if c.outdated then
+                    badge = badge .. ' · outdated'
+                end
+                lines[#lines + 1] = ('%s:%s%s%s'):format(
+                    c.path or 'Review',
+                    first,
+                    c.line ~= vim.NIL and c.line or 'file',
+                    badge
+                )
                 vim.list_extend(lines, vim.split(c.body, '\n', { plain = true }))
                 lines[#lines + 1] = ''
             end
@@ -229,7 +302,7 @@ function M.start(s)
             if win then
                 vim.keymap.set('n', '<CR>', function()
                     vim.api.nvim_win_close(win, false)
-                    decide(s, state)
+                    decide(s, state, preview_generation)
                 end, { buffer = vim.api.nvim_win_get_buf(win), nowait = true })
             end
         end)
