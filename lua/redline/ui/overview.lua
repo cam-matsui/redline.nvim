@@ -126,6 +126,9 @@ local function render(pr, width)
             stale and hl.pending or hl.hash
         )
     end
+    if pr.refresh_status then
+        b.line(pr.refresh_status, hl.pending)
+    end
     if pr.sync_status then
         b.line(pr.sync_status, hl.meta)
     end
@@ -529,53 +532,72 @@ function M.open()
         local_overview(session, args)
         return
     end
-    local update
+    -- Cache only successful read responses in this pinned session. Rebuild
+    -- rows, links, sync status and width-dependent formatting on every open.
+    local request = session.overview_cache or {}
+    local links = {}
     local function loading(message)
         return { ('#%d  %s'):format(pr.number, pr.title or ''), pr.url, '', message }
+    end
+    local function update(buf, win)
+        if session.closed or not vim.api.nvim_win_is_valid(win) then
+            return
+        end
+        if not request.meta then
+            local message = request.meta_failed and 'PR details unavailable · R to retry' or 'Loading PR details…'
+            update_buffer(buf, loading(message), {}, win)
+            return
+        end
+        local status
+        if request.meta_failed then
+            status = 'Refresh failed · showing cached PR details · R to retry'
+        elseif request.stack_failed and type(request.stack) == 'table' then
+            status = 'Stack refresh failed · showing cached stack · R to retry'
+        elseif request.loading then
+            status = 'Showing cached PR details · refreshing…'
+        end
+        local model = vim.tbl_extend('force', request.meta, {
+            pinned = pr.head_oid,
+            pinned_base = pr.base_oid,
+            sync_status = session.sync_status,
+            stack = request.stack,
+            stack_error = request.stack_failed and 'Native stack information unavailable' or nil,
+            refresh_status = status,
+        })
+        local lines, marks, targets = render(model, math.max(1, vim.api.nvim_win_get_width(win) - 3))
+        links = targets
+        update_buffer(buf, lines, marks, win)
     end
     local buf, win = M.show(loading('Loading PR details…'), {}, ' PR overview ', {
         large = true,
         footer = ' gx Browser/link · s Stack · R Refresh · ? Shortcuts · q Close ',
-        on_resize = function()
-            if update then
-                update()
-            end
-        end,
+        on_resize = update,
     })
-    local meta, stack, stack_error
-    local generation, links = 0, {}
-    update = function()
-        if session.closed or not vim.api.nvim_win_is_valid(win) or not meta then
-            return
-        end
-        meta.stack, meta.stack_error = stack, stack_error
-        meta.pinned, meta.pinned_base, meta.sync_status = pr.head_oid, pr.base_oid, session.sync_status
-        local lines, marks, targets = render(meta, math.max(1, vim.api.nvim_win_get_width(win) - 3))
-        links = targets
-        update_buffer(buf, lines, marks, win)
-    end
     local function refresh()
-        generation = generation + 1
-        local request = generation
+        -- A response may populate the cache after q, but must never replace
+        -- a newer refresh, including one started in a reopened window.
+        local current = { meta = request.meta, stack = request.stack, loading = true }
+        request, session.overview_cache = current, current
+        update(buf, win)
         gh.pr_overview(pr.url, session.root, function(data)
-            if session.closed or request ~= generation or not vim.api.nvim_win_is_valid(win) then
+            if session.closed or session.overview_cache ~= current then
                 return
             end
-            if not data then
-                if not meta then
-                    update_buffer(buf, loading('PR details unavailable · R to retry'), {}, win)
-                end
-                return
+            current.loading, current.meta_failed = false, not data
+            if data then
+                current.meta = data
             end
-            meta = data
-            update()
+            update(buf, win)
         end)
         require('redline.github').stack(pr, function(result, err)
-            if request ~= generation then
+            if session.closed or session.overview_cache ~= current then
                 return
             end
-            stack, stack_error = result, err and 'Native stack information unavailable' or nil
-            update()
+            current.stack_failed = err ~= nil or result == nil
+            if not current.stack_failed then
+                current.stack = result -- false means no stack
+            end
+            update(buf, win)
         end)
     end
     vim.keymap.set('n', 'R', refresh, { buffer = buf, desc = 'Refresh PR details' })
@@ -583,6 +605,7 @@ function M.open()
         require('redline.command').help()
     end, { buffer = buf, desc = 'Show review shortcuts' })
     vim.keymap.set('n', 's', function()
+        local stack = request.stack
         if type(stack) ~= 'table' then
             return
         end
