@@ -70,6 +70,8 @@ The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in sou
 
 In the file panel: `<Enter>` opens a file or toggles a directory, `h`/`l` collapse/expand, `/` filters, `m` filters by CODEOWNERS, `u` shows unresolved threads, `d` shows drafts, `v` marks a file viewed, `a` clears filters, `?` shows help, and `q` hides the panel. `:Review list` includes outdated and file-level discussions. `:Review comment-file` creates a file-level comment.
 
+In split view, the original pane uses red, the updated pane uses green, and unchanged code keeps your theme. Set `diff = { style = 'native' }` to use your theme's native diff highlighting, or `diff = { word_highlight = false }` to omit the stronger changed-text backgrounds. If another native diff is active in the review tab, Redline shows its inline view rather than joining that comparison.
+
 ## GitHub drafts and updates
 
 An unchanged suggestion keeps its ID. A new body updates that ID. When ranges move, merge, or split, Redline checks the replacements on GitHub before removing superseded drafts. You may see both versions while the operation is in progress; submission waits for reconciliation.

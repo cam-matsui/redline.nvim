@@ -23,6 +23,7 @@ local M = {}
 
 ---@class redline.Config
 ---@field view 'inline'|'split' initial review view
+---@field diff { style: 'subtle'|'native', word_highlight: boolean } split-only styling
 ---@field default_base string|nil base ref for `:Review branch`; nil auto-detects origin/HEAD
 ---@field panel { position: 'left'|'right', width: integer }
 ---@field keymaps redline.KeymapConfig leader mappings, active only in review tabs
@@ -36,6 +37,7 @@ local defaults = {
     view = 'inline',
     default_base = nil,
     panel = { position = 'right', width = 38 },
+    diff = { style = 'subtle', word_highlight = true },
     keymaps = {
         enabled = true,
         comment = '<leader>rc',
@@ -101,6 +103,10 @@ function M.setup(opts)
         return require('redline.render').renderers[v] ~= nil
     end, "a registered renderer ('inline' or 'split')")
     vim.validate('panel.width', options.panel.width, 'number')
+    vim.validate('diff.style', options.diff.style, function(value)
+        return value == 'subtle' or value == 'native'
+    end, "'subtle' or 'native'")
+    vim.validate('diff.word_highlight', options.diff.word_highlight, 'boolean')
     vim.validate('export.destination', options.export.destination, 'string')
     vim.validate('export.preamble', options.export.preamble, 'boolean')
     vim.validate('auto_refresh', options.auto_refresh, 'boolean')
