@@ -72,6 +72,7 @@ local function fixture(fn)
                 id = node,
                 body = input.body,
                 state = 'PENDING',
+                viewerCanUpdate = true,
                 path = input.path,
                 line = input.line,
                 startLine = input.startLine,
@@ -173,6 +174,42 @@ local function idle(w)
         return not w.busy and not w.scheduled
     end, 'sync settled')
 end
+
+describe('editing a generated pending draft', function()
+    it('updates only the explanation on the exact owned ID and retains the suggestion and pending review', function()
+        fixture(function(s, w, remote, calls)
+            sync.capture(s, 'retry.py', 'timeout = 45')
+            idle(w)
+            local id, initial = next(remote.comments)
+            local comments = require('redline.comments')
+            local draft = assert(comments.pending_edit(s, remote, initial))
+            local editor = require('redline.ui.input')
+            local open, success = editor.open, false
+            editor.open = function(opts)
+                eq({ '' }, opts.initial)
+                opts.on_confirm({ 'Why we need longer' })
+            end
+            local ok, err = pcall(comments.edit, draft, s, function()
+                success = true
+            end)
+            editor.open = open
+            assert(ok, err)
+            idle(w)
+            eq(true, success)
+            eq(
+                { 'start', 'create', 'update' },
+                vim.tbl_map(function(c)
+                    return c.action
+                end, calls)
+            )
+            eq(id, calls[3].input.pullRequestReviewCommentId)
+            eq('Why we need longer\n\n' .. compiler.body({ 'timeout = 45' }), remote.comments[id].body)
+            eq('PENDING', remote.review.state)
+            remote.comments[id].viewerCanUpdate = false
+            eq(nil, comments.pending_edit(s, remote, remote.comments[id]))
+        end)
+    end)
+end)
 
 local function saved(s, bytes)
     sync.capture(s, 'retry.py', bytes)

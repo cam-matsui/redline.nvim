@@ -279,6 +279,7 @@ function M.start(s)
                 vim.list_extend(lines, vim.split(state.review.body, '\n', { plain = true }))
                 lines[#lines + 1] = ''
             end
+            local rows = {}
             local ordered = vim.tbl_values(state.comments)
             table.sort(ordered, function(a, b)
                 return (a.path or '') .. a.id < (b.path or '') .. b.id
@@ -289,13 +290,17 @@ function M.start(s)
                 if c.outdated then
                     badge = badge .. ' · outdated'
                 end
-                lines[#lines + 1] = ('%s:%s%s%s'):format(
+                local row = #lines + 1
+                lines[row] = ('%s:%s%s%s'):format(
                     c.path or 'Review',
                     first,
                     c.line ~= vim.NIL and c.line or 'file',
                     badge
                 )
                 vim.list_extend(lines, vim.split(c.body, '\n', { plain = true }))
+                for i = row, #lines do
+                    rows[i] = c
+                end
                 lines[#lines + 1] = ''
             end
             if next(s.writer.data.blocked) then
@@ -304,8 +309,28 @@ function M.start(s)
                     lines[#lines + 1] = file .. ': ' .. reason
                 end
             end
-            local _, win = require('redline.ui.overview').show(lines, {}, ' Pending review · <Enter> continues ')
+            local buf, win =
+                require('redline.ui.overview').show(lines, {}, ' Pending review · e Edit · Enter Continue ')
             if win then
+                vim.keymap.set('n', 'e', function()
+                    local c = rows[vim.api.nvim_win_get_cursor(win)[1]]
+                    if not c then
+                        return report('Select a pending comment')
+                    end
+                    local comments = require('redline.comments')
+                    local draft, err = comments.pending_edit(s, state, c)
+                    if not draft then
+                        return report(err)
+                    end
+                    -- Never leave a stale submission preview open during an
+                    -- edit. On success build a new verified preview.
+                    vim.api.nvim_win_close(win, false)
+                    comments.edit(draft, s, function()
+                        if not s.closed and require('redline.session').current == s then
+                            M.start(s)
+                        end
+                    end)
+                end, { buffer = buf, desc = 'Edit pending comment' })
                 vim.keymap.set('n', '<CR>', function()
                     vim.api.nvim_win_close(win, false)
                     decide(s, state, preview_generation)

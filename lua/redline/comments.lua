@@ -133,25 +133,29 @@ function M.suggest_visual()
     M.suggest(vim.fn.line("'<"), vim.fn.line("'>"))
 end
 
+local function under_cursor(ctx)
+    local line = vim.api.nvim_win_get_cursor(0)[1]
+    return vim.tbl_filter(function(c)
+        if c.path ~= ctx.path or c.side ~= ctx.side then
+            return false
+        end
+        local a, b = session.display(ctx.session, c)
+        return a and b and line >= a and line <= b
+    end, ctx.session.comments)
+end
+
 function M.at_cursor()
     local ctx = context()
     if not ctx then
         return
     end
-    local line = vim.api.nvim_win_get_cursor(0)[1]
-    local found
-    for _, c in ipairs(ctx.session.comments) do
-        if c.path == ctx.path and c.side == ctx.side then
-            local a, b = session.display(ctx.session, c)
-            if a and b and line >= a and line <= b then
-                if not c.remote and not c.reply_to then
-                    return c
-                end
-                found = found or c
-            end
+    local found = under_cursor(ctx)
+    for _, c in ipairs(found) do
+        if not c.remote and not c.reply_to then
+            return c
         end
     end
-    return found
+    return found[1]
 end
 
 local function required()
@@ -177,46 +181,201 @@ function M.remove(s, c)
     session.redraw(s)
 end
 
-function M.edit_at_cursor(selected)
-    local c, s = selected or required(), session.current
-    if not c then
-        return
-    end
-    if c.remote and not c.remote.can_update then
+function M.can_edit(c)
+    return not c.remote or c.remote.can_update == true
+end
+
+local function label(c)
+    local names = { draft = 'local draft', pending = 'pending', submitted = 'published', outdated = 'outdated' }
+    local kind = c.generated and ' · generated suggestion'
+        or (c.reply_to or (c.remote and c.remote.in_reply_to)) and ' · reply'
+        or ''
+    return ('%s · %s%s'):format(
+        c.remote and '@' .. (c.remote.author or '?') or 'You',
+        names[c.state] or 'comment',
+        kind
+    )
+end
+
+-- Read the exact ID after taking the mutation queue slot. GitHub has no
+-- comment compare-and-swap: a lost response is never grounds to retry.
+local function update_remote(s, c, body, done)
+    local github = require('redline.github')
+    local r = c.remote
+    local expected = c.state == 'pending' and 'PENDING' or 'SUBMITTED'
+    github.mutate(
+        s.pr,
+        'update',
+        { pullRequestReviewCommentId = r.node_id, body = body },
+        function(result, err, unknown)
+            if not result or result.id ~= r.node_id or result.body ~= body or result.state ~= expected then
+                session.reload_threads(s)
+                return vim.notify(
+                    'redline: '
+                        .. (err or 'Comment edit not confirmed')
+                        .. (unknown and ' · verify on GitHub before retrying' or ''),
+                    vim.log.levels.WARN
+                )
+            end
+            if not s.closed then
+                for _, live in ipairs(s.comments) do
+                    if live.remote and live.remote.node_id == r.node_id and live.body == c.body then
+                        live.body, live.remote.updated_at = body, result.updatedAt
+                    end
+                end
+                session.redraw(s)
+                session.reload_threads(s)
+                if done then
+                    done()
+                end
+            end
+        end,
+        function(_, ready)
+            if s.closed then
+                return ready(false, 'Review closed; edit not sent')
+            end
+            github.comment(s.pr, r.node_id, function(now, err)
+                if s.closed then
+                    return ready(false, 'Review closed; edit not sent')
+                end
+                for _, owned in pairs(s.writer and s.writer.data.owned or {}) do
+                    if owned.id == r.node_id then
+                        return ready(false, 'Draft ownership changed; reopen the comment')
+                    end
+                end
+                if not now then
+                    return ready(false, err or 'Comment unavailable')
+                end
+                if
+                    now.viewerCanUpdate ~= true
+                    or now.id ~= r.node_id
+                    or type(now.pullRequest) ~= 'table'
+                    or now.pullRequest.id ~= s.pr.node_id
+                then
+                    return ready(false, 'GitHub no longer allows editing this comment')
+                end
+                if
+                    now.body ~= c.body
+                    or (r.updated_at and now.updatedAt ~= r.updated_at)
+                    or now.state ~= expected
+                    or (
+                        r.review_id
+                        and (type(now.pullRequestReview) ~= 'table' or now.pullRequestReview.id ~= r.review_id)
+                    )
+                then
+                    return ready(false, 'Comment changed on GitHub; edit not sent. Refresh and reopen the comment.')
+                end
+                ready(true)
+            end)
+        end
+    )
+end
+
+function M.edit(c, s, done)
+    if s.closed or not M.can_edit(c) then
         vim.notify('redline: this comment cannot be edited')
         return
     end
+    local snapshot = vim.deepcopy(c)
     local starting = c.generated and (c.prose or '') or c.body
+    local title = c.generated and ' Edit explanation (code comes from file) '
+        or c.state == 'pending' and ' Edit pending comment (not published) '
+        or c.remote and ' Edit published comment on GitHub '
+        or ' Edit local comment '
     require('redline.ui.input').open({
-        title = c.generated and ' Explain suggestion ' or ' Edit comment ',
+        title = title,
         initial = vim.split(starting, '\n', { plain = true }),
         on_confirm = function(lines)
+            if s.closed then
+                return
+            end
             local body = table.concat(lines, '\n')
-            if c.generated then
-                require('redline.sync').explain(s, c, body)
-            elseif c.remote then
-                if vim.trim(body) == '' then
-                    return
+            if body == starting then
+                if done then
+                    done()
                 end
-                require('redline.github').mutate(
-                    s.pr,
-                    'update',
-                    { pullRequestReviewCommentId = c.remote.node_id, body = body },
-                    function(result, err)
-                        if result then
-                            c.body = body
-                            session.redraw(s)
-                        else
-                            vim.notify('redline: ' .. tostring(err))
-                        end
-                    end
-                )
-            elseif vim.trim(body) ~= '' then
+                return
+            end
+            if not c.generated and vim.trim(body) == '' then
+                return vim.notify('redline: a comment cannot be empty; use Delete instead')
+            end
+            if c.remote then
+                update_remote(s, snapshot, body, done)
+            elseif s.pr then
+                require('redline.sync').edit(s, snapshot, body, done)
+            elseif vim.list_contains(s.comments, c) and c.body == snapshot.body then
                 c.body = body
                 change(s, c)
+                if done then
+                    done()
+                end
+            else
+                vim.notify('redline: local comment changed; reopen it before editing')
             end
         end,
     })
+end
+
+function M.edit_at_cursor(selected)
+    local s = session.current
+    if not s then
+        return
+    end
+    if selected then
+        return M.edit(selected, s)
+    end
+    local ctx = context()
+    if not ctx then
+        return
+    end
+    local candidates = vim.tbl_filter(M.can_edit, under_cursor(ctx))
+    if #candidates == 1 then
+        return M.edit(candidates[1], s)
+    end
+    if #candidates == 0 then
+        return vim.notify('redline: no editable comment here; try :Review list')
+    end
+    vim.ui.select(candidates, {
+        prompt = 'Edit review comment',
+        format_item = function(c)
+            return label(c) .. ': ' .. (c.prose or c.body):match('[^\n]*')
+        end,
+    }, function(c)
+        if c and session.current == s then
+            M.edit(c, s)
+        end
+    end)
+end
+
+-- Use the IDs from the submission preview. A Redline-owned draft must
+-- stay in the journal's update path, including generated explanations.
+function M.pending_edit(s, state, c)
+    if c.viewerCanUpdate ~= true or c.state ~= 'PENDING' then
+        return nil, 'This draft cannot be edited'
+    end
+    local data = s.writer.data
+    for key, owned in pairs(data.owned) do
+        if owned.id == c.id then
+            local draft = data.wanted[key]
+            if not draft or draft.body ~= c.body or (owned.updated and owned.updated ~= c.updatedAt) then
+                return nil, 'Draft changed; run :Review sync or inspect :Review status'
+            end
+            local result = vim.deepcopy(draft)
+            result.sync_key, result.remote_id, result.state = key, c.id, 'pending'
+            return result
+        end
+    end
+    return {
+        body = c.body,
+        state = 'pending',
+        remote = {
+            node_id = c.id,
+            can_update = true,
+            review_id = state.review and state.review.id,
+            updated_at = c.updatedAt,
+            author = type(c.author) == 'table' and c.author.login or state.viewer.login,
+        },
+    }
 end
 
 function M.delete_at_cursor(selected)
@@ -348,17 +507,29 @@ function M.ordered(s, predicate)
 end
 
 local function read_discussion(s, choice)
-    local lines, thread = {}, require('redline.ui.threads')
+    local lines, rows, thread = {}, {}, require('redline.ui.threads')
     local same = M.ordered(s, function(c)
         return thread._thread_key(c) == thread._thread_key(choice)
     end)
     table.sort(same, thread._thread_order)
     for _, c in ipairs(same) do
-        lines[#lines + 1] = c.remote and '@' .. c.remote.author or 'You'
+        local first = #lines + 1
+        lines[first] = label(c)
         vim.list_extend(lines, vim.split(c.body, '\n', { plain = true }))
+        for i = first, #lines do
+            rows[i] = c
+        end
         lines[#lines + 1] = ''
     end
-    require('redline.ui.overview').show(lines, {}, ' Discussion ')
+    local buf, win = require('redline.ui.overview').show(lines, {}, ' Discussion · e Edit · q Close ')
+    vim.keymap.set('n', 'e', function()
+        local c = rows[vim.api.nvim_win_get_cursor(win)[1]]
+        if not c or not M.can_edit(c) then
+            return vim.notify('redline: select an editable comment')
+        end
+        vim.api.nvim_win_close(win, false)
+        M.edit(c, s)
+    end, { buffer = buf, desc = 'Edit selected comment' })
 end
 
 function M.goto_comment(c)
@@ -435,12 +606,24 @@ function M.pick()
                 or c.is_resolved and '[resolved] '
                 or c.kind == 'suggestion' and '[suggestion] '
                 or ''
-            return ('%s:%s %s%s'):format(c.path, c.line or c.original_line or 'file', badge, c.body:match('[^\n]*'))
+            return ('%s:%s %s%s: %s'):format(
+                c.path,
+                c.line or c.original_line or 'file',
+                badge,
+                label(c),
+                c.body:match('[^\n]*')
+            )
         end,
     }, function(choice)
         if choice and not s.closed then
-            local options =
-                { 'Open', 'Read discussion', 'Reply', 'Edit', 'Delete', choice.is_resolved and 'Reopen' or 'Resolve' }
+            local options = { 'Open', 'Read discussion', 'Reply' }
+            if M.can_edit(choice) then
+                options[#options + 1] = 'Edit'
+            end
+            if not choice.remote or choice.remote.can_delete then
+                options[#options + 1] = 'Delete'
+            end
+            options[#options + 1] = choice.is_resolved and 'Reopen' or 'Resolve'
             vim.ui.select(options, { prompt = choice.path }, function(action)
                 if not action or s.closed or session.current ~= s then
                     return

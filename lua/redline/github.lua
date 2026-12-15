@@ -91,6 +91,7 @@ function M.threads(pr, cb)
                     in_reply_to = reply and reply.id,
                     author = author and author.login or 'unknown',
                     created_at = c.createdAt or '',
+                    updated_at = c.updatedAt,
                     url = c.url,
                     can_update = c.viewerCanUpdate,
                     can_delete = c.viewerCanDelete,
@@ -211,7 +212,7 @@ function M.pending(pr, cb)
                         pr,
                         [[query($id:ID!, $after:String) { node(id:$id) { ... on PullRequestReview {
                     id state body comments(first:75,after:$after) { pageInfo { hasNextPage endCursor }
-                    nodes { id body path line startLine subjectType state updatedAt outdated author { login } replyTo { id } originalCommit { oid } } }
+                    nodes { id body path line startLine subjectType state updatedAt outdated viewerCanUpdate author { login } replyTo { id } originalCommit { oid } } }
                 } } }]],
                         { id = review.id, after = after },
                         'sync',
@@ -240,6 +241,21 @@ function M.pending(pr, cb)
         )
     end
     M.gql(pr, 'query { viewer { id login } }', {}, 'sync', 'Checking GitHub account', viewer_done)
+end
+
+function M.comment(pr, id, cb)
+    M.gql(
+        pr,
+        [[query($id:ID!) { node(id:$id) { ... on PullRequestReviewComment {
+        id body updatedAt state viewerCanUpdate pullRequest { id } pullRequestReview { id }
+    } } }]],
+        { id = id },
+        'thread',
+        'Checking review comment',
+        function(data, err)
+            cb(data and value(data.node), err)
+        end
+    )
 end
 
 function M.review(pr, id, cb)

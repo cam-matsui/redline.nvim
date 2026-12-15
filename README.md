@@ -78,6 +78,8 @@ In split view, the original pane uses red, the updated pane uses green, and unch
 
 ## GitHub drafts and updates
 
+Use `<leader>re` on a commented line. If several comments or replies are editable, Redline asks which one to edit. You can also press `e` on an editable comment in a discussion or pending review preview. Confirm with `Ctrl-s`. Editing a pending comment does not publish it. To change the code in an automatically generated suggestion, edit and save the source file; the comment editor changes its explanation only.
+
 An unchanged suggestion keeps its ID. A new body updates that ID. When ranges move, merge, or split, Redline checks the replacements on GitHub before removing superseded drafts. You may see both versions while the operation is in progress; submission waits for reconciliation.
 
 If an explanation would be lost, an external suggestion overlaps your edit, or a draft changes in the browser, open `:Review status`. Use `r` to reconcile, `gx` to inspect GitHub, or `q` to leave the conflict paused. `g` keeps GitHub’s version; `l` confirms the displayed local proposals when safe. Use `e` on a proposed item to edit its explanation before confirming. `p` previews the tracked file’s complete on-disk diff against the pinned head; use `:write {path}` in that preview to save it. These decisions do not overwrite source files.
