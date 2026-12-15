@@ -61,6 +61,17 @@ local function replace(path, data)
     return true
 end
 
+function M.current(path, revision)
+    local old, read_err = M.read(path)
+    if read_err then
+        return nil, read_err
+    end
+    if (old and old.revision) ~= revision then
+        return nil, 'Journal changed elsewhere; export your work and reopen in a fresh session: ' .. path
+    end
+    return true
+end
+
 -- Serialize the revision check and rename, never the network round trip. A
 -- competing editor must re-open the review instead of replacing newer intent.
 function M.write(path, data)
@@ -75,12 +86,9 @@ function M.write(path, data)
     end
     local before = data.revision
     local ok, written, why = pcall(function()
-        local old, read_err = M.read(path)
-        if read_err then
-            return nil, read_err
-        end
-        if (old and old.revision) ~= before then
-            return nil, 'Journal changed elsewhere; export your work and reopen in a fresh session: ' .. path
+        local current, problem = M.current(path, before)
+        if not current then
+            return nil, problem
         end
         data.revision = (before or 0) + 1
         return replace(path, data)

@@ -74,7 +74,8 @@ local function post(s, state, event, body)
             then
                 return ready(false, err or 'Pending review changed while queued; reopen the preview')
             end
-            ready(true)
+            local fresh, problem = require('redline.journal').current(w.path, w.data.revision)
+            ready(fresh == true, problem)
         end)
     end
     local function submit(review)

@@ -332,6 +332,10 @@ local function dispatch_guard(w, generation, op)
             if generation ~= w.generation then
                 return ready(false)
             end
+            local fresh, problem = journal.current(w.path, w.data.revision)
+            if not fresh then
+                return ready(false, problem)
+            end
             if op.action == 'start' then
                 return ready(not state.review)
             end
