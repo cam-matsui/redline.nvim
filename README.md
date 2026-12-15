@@ -1,234 +1,95 @@
 # redline.nvim
 
-[![CI](https://github.com/cam-matsui/redline.nvim/actions/workflows/ci.yml/badge.svg)](https://github.com/cam-matsui/redline.nvim/actions/workflows/ci.yml)
-[![Neovim](https://img.shields.io/badge/Neovim-0.11%2B-57A143?logo=neovim&logoColor=white)](https://neovim.io)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+Code review as a thin layer on your Neovim buffers. Open the codebase at the revision you're reviewing, rather than opening a copy of a patch in a separate editor.
 
-Code review inside Neovim — for agent diffs and GitHub PRs, with one comment
-model.
+- Inline diffs, a changed-files tree on the right, and a side-by-side toggle.
+- Real file buffers: use your own LSP mappings, `gf`, search, jumplist, editors, formatters, and undo.
+- Review uncommitted changes, one commit, a contiguous range, or a GitHub PR.
+- In PR reviews, an ordinary save syncs eligible edits as **pending GitHub suggestions**. Only explicit submission publishes a pending review. Editing or deleting an existing GitHub comment and resolving a thread are direct GitHub actions.
 
-Two workflows share the same review surface:
-
-1. **Local review** — open the working tree (or a branch) as a review: `:Review`
-   shows every changed file as a side-by-side native diff. Add inline comments
-   and suggested changes, then `:Review export` renders them as GitHub-style
-   markdown you can hand straight to Claude Code (or any coding agent) to act on.
-2. **GitHub PR review** — `:Review pr 123` browses a PR's diffs with existing
-   review threads inline. Comment, suggest, reply, then `:Review submit` to
-   approve / request changes / comment — all through the `gh` CLI.
-
-Comments use GitHub's review-comment schema natively (`path`, `line`, `side`,
-`start_line`, `body` with ` ```suggestion ` fences), so a local export and a PR
-submission are literally the same data.
-
-**Why not an existing plugin?** [octo.nvim](https://github.com/pwntester/octo.nvim)
-and friends are full GitHub clients; [diffview.nvim](https://github.com/sindrets/diffview.nvim)
-views diffs but has no comment layer; agent-integration plugins gate edits at
-proposal time without comments. redline is the minimal review loop across both:
-diff → annotate → export or submit.
-
-## Requirements
-
-- Neovim **0.11+**
-- `git`
-- [`gh` CLI](https://cli.github.com), authenticated (`gh auth login`) — PR review only
-- No plugin dependencies
+**v2 is in draft.** See the [acceptance report](doc/v2-acceptance.md) for tested workflows, limitations, and the live checks still needed before release.
 
 ## Install
 
-With [lazy.nvim](https://github.com/folke/lazy.nvim):
+Requires Neovim 0.11+, Git, and an authenticated [`gh`](https://cli.github.com/) for PRs. No mandatory Neovim plugin dependencies.
 
 ```lua
-return { 'cam-matsui/redline.nvim', opts = {} }
+return { 'cam-matsui/redline.nvim', branch = 'v2/native-review', opts = {} }
 ```
 
-Developing locally:
+The branch above is the tip of the draft stack. If you already have the development checkout, you can instead point Lazy at it:
 
 ```lua
-return { 'cam-matsui/redline.nvim', dir = '~/dev/redline.nvim', opts = {} }
-```
-
-`setup()`/`opts` is optional — `:Review` works with defaults.
-
-## Quickstart
-
-```
-:Review              " review working tree vs HEAD (what did the agent change?)
-:Review branch main  " review everything this branch changes vs merge-base(main)
-:Review pr           " pick an open PR to review (or :Review pr 123)
-:Review pr https://github.com/owner/repo/pull/123   " any PR, from anywhere
-:Review requests     " pick from PRs across GitHub that await your review
-```
-
-In the review tab: `cc` comments on the cursor line or visual selection,
-`cs` turns a visual selection into a suggested change, `X` exports the review,
-`S` submits it (PR reviews). `q` closes.
-
-## Reviewing an agent's changes
-
-redline's local review is built for the Claude Code / OpenCode loop: the agent
-edits files and leaves them **uncommitted**, and `:Review` (working tree vs
-HEAD) is exactly "what did the agent just change".
-
-The tightest loop, configured once:
-
-```lua
-opts = {
-  export = { destination = '.redline/review.md', preamble = true },
-  auto_refresh = true,
+return {
+  'cam-matsui/redline.nvim',
+  dir = vim.fn.expand('~/dev/redline.nvim'),
+  opts = {
+    auto_refresh = true,
+    export = { destination = '.redline/review.md', preamble = true },
+  },
 }
 ```
 
-Then per review:
+## Start a review
 
-1. The agent makes changes and leaves them uncommitted.
-2. `:Review` — side-by-side diff of everything that changed, with a file panel.
-3. Comment (`cc`), suggest exact replacements (`cs` on a visual selection),
-   move around (`]f`/`[f` files, `]C`/`[C` comments).
-4. `:Review export` writes `.redline/review.md` (repo-root-relative, and
-   gitignored — see below). With `preamble = true` the file opens with a short
-   instruction block, so it's self-contained.
-5. Tell the agent: *"apply the review in `.redline/review.md`"*. Each
-   ` ```suggestion ` block is an exact replacement for the referenced lines.
-6. The agent edits again. When you switch back to Neovim, `auto_refresh` re-reads
-   the working tree — the diff updates and your still-open draft comments
-   re-anchor to lines that moved. Back to step 3.
-
-Keep review files out of git globally by adding `.redline/` to
-`~/.config/git/ignore` (git's default global ignore file), so it applies in
-every repo you review in without touching each project's `.gitignore`.
-
-## Commands
-
-All functionality is under one command, `:Review [subcommand]`:
-
-| Subcommand | Action |
+| Command | Comparison |
 |---|---|
-| *(none)* | review working tree vs HEAD |
-| `branch [ref]` | review vs merge-base with `ref` (default: `default_base` or origin's default branch) |
-| `pr [n \| url]` | review a GitHub PR: a number/picker for the repo you're in, or any PR by URL from anywhere |
-| `requests` | pick from all open PRs (any repo) that request you as a reviewer |
-| `comment` | comment at cursor (or on a `:'<,'>` range) |
-| `suggest` | suggested change from a visual range |
-| `edit` / `delete` | edit / delete the draft comment under the cursor |
-| `reply` | reply to the PR thread under the cursor |
-| `next` / `prev` | jump between comments (crosses files) |
-| `list` | pick from all draft comments |
-| `export [path]` | export review as markdown (buffer by default) |
-| `submit` | submit the PR review (approve / request changes / comment) |
-| `refresh` | re-read the source; comment anchors follow moved lines |
-| `overview` | PR summary: state, description, CI checks, commits, conversation (PR reviews) |
-| `files` | focus the file panel |
-| `mine` | toggle a filter to only the files you own via CODEOWNERS (PR reviews) |
-| `toggle-threads` | collapse/expand inline comment display |
-| `close` | end the review |
+| `:Review` | HEAD → current checkout, with staged, unstaged, and untracked changes |
+| `:Review branch main` | Merge base with `main` → current checkout |
+| `:Review commit abc123` | First parent → commit (or empty tree for a root commit) |
+| `:Review range A..B` | A → B, where A is an ancestor of B |
+| `:Review commit` / `:Review range` | Pick a commit or inclusive endpoints |
+| `:Review pr 42` / `:Review pr <url>` | Open the PR in a dedicated worktree |
+| `:Review pr` / `:Review requests` | Pick a PR in this repository / your requested reviews |
 
-## Default keymaps
+Redline reuses your buffers in a working-tree review. Historical reviews reuse a clean checkout at the requested tip or create a persistent detached worktree. PRs always use an isolated worktree at the exact PR head. The review tab has its own working directory for search and navigation. If opening a PR without a matching clone, Redline asks before creating a managed clone.
 
-Buffer-local, only inside review buffers. Disable with
-`keymaps = { enabled = false }` and map the `<Plug>(Review*)` targets yourself.
+A worktree won't contain ignored dependencies from your main checkout. Use your normal toolchain to set up environments only for projects you trust; Redline doesn't install or copy dependencies or run project setup scripts. It doesn't switch, stage, reset, stash, or push your work.
 
-| Keys | Action |
+## Review keys
+
+The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in source buffers. Use `<Plug>(Review…)` mappings or `keymaps = { enabled = false }` to customize. With your leader mapped to Space, the two main keys are **Space r d** and **Space r o**.
+
+| Key | Action |
 |---|---|
-| `cc` | comment (line or visual range) |
-| `cs` | suggest change (visual range) |
-| `ce` / `cd` / `cr` | edit / delete / reply to comment under cursor |
-| `]C` / `[C` | next / previous comment |
-| `]f` / `[f` | next / previous file |
-| `]c` / `[c` | next / previous diff hunk (built-in diff mode) |
-| `go` | open the real file at the cursor line |
-| `X` | export review |
-| `S` | submit PR review |
-| `R` | refresh |
-| `O` | toggle "files owned by me" filter (PR reviews) |
-| `P` | open the PR overview screen (PR reviews) |
-| `q` | close review |
-| `<CR>` (panel) | open file under cursor |
+| `<leader>rd` | Toggle inline / side-by-side; use the old side to select deleted lines |
+| `<leader>ro` | PR, commit, range, or checkout overview |
+| `<leader>rf` | Focus / hide / reopen changed files |
+| `<leader>rb` | Return to the selected review file after exploring |
+| `<leader>rn` / `<leader>rp` | Next / previous matching file |
+| `<leader>r]` / `<leader>r[` | Next / previous comment |
+| `<leader>rt` | Expand / collapse a thread |
+| `<leader>rc` | Comment on a line or visual selection |
+| `<leader>rg` | Compose an explicit suggestion for the visual range |
+| `<leader>rr` | Reply to a thread |
+| `<leader>re` / `<leader>rD` | Edit / delete a comment or draft |
+| `<leader>rx` | Resolve / reopen the thread |
+| `<leader>rs` | Preview and submit the pending review |
+| `<leader>ry` / `<leader>rR` | Retry pending sync / refresh |
+| `<leader>rX` / `<leader>rq` | Export local comments / close review |
 
-In the comment input float: `<C-s>` (or `<CR>` in normal mode) confirms,
-`q` or `<Esc><Esc>` cancels. A single `<Esc>` only leaves insert mode, so it
-never discards what you were writing.
+In the file panel: `<Enter>` opens a file or toggles a directory, `h`/`l` collapse/expand, `/` filters, `m` filters by CODEOWNERS, `u` shows unresolved threads, `d` shows drafts, `v` marks a file viewed, `a` clears filters, `?` shows help, and `q` hides the panel. `:Review list` includes outdated and file-level discussions. `:Review comment-file` creates a file-level comment.
 
-**Editing and replying.** Put the cursor on a commented line (the `┃` sign):
-`ce` reopens your draft in the input float, `cd` deletes it, and in PR reviews
-`cr` replies to the GitHub thread under the cursor. `:Review list` picks any
-draft to jump back to.
+## GitHub drafts and updates
 
-**Seeing the whole file.** The diff buffers always contain the full file —
-Neovim's diff mode just folds unchanged regions. Standard fold keys apply:
-`zo`/`zc` open/close a fold, `zR` opens all (whole file visible), `zM` refolds.
-More context around changes: `:set diffopt+=context:12` (default 6).
+An unchanged suggestion keeps its ID. A new body updates that ID. When ranges move, merge, or split, Redline checks the replacements on GitHub before removing superseded drafts. You may see both versions while the operation is in progress; submission waits for reconciliation.
 
-## Configuration
+If an explanation would be lost, an external suggestion overlaps your edit, or a draft changes in the browser, open `:Review status`. Use `r` to reconcile, `gx` to inspect GitHub, or `q` to leave the conflict paused. `g` keeps GitHub’s version; `l` confirms the displayed local proposals when safe. Use `e` on a proposed item to edit its explanation before confirming. `p` previews the tracked file’s complete on-disk diff against the pinned head; use `:write {path}` in that preview to save it. These decisions do not overwrite source files.
 
-Defaults shown:
+Saving first writes the source file normally, then Redline converts eligible saved replacements into suggestions against the pinned PR head. A spinner indicates GitHub activity. Rapid saves converge to the most recent saved contents; saving an undo removes your corresponding generated draft. Unsaved edits and formatter changes made externally after a write aren't automatically sent. If the last captured file changes on disk, status and submission preflight ask you to inspect it and save again. Redline observes writes to the PR worktree while its review tab is open, including writes in other windows. It does not upload edits in the original checkout.
 
-```lua
-require('redline').setup({
-    view = 'split',            -- side-by-side native diff (only renderer today)
-    default_base = nil,        -- base ref for :Review branch; nil auto-detects origin/HEAD
-    panel = { position = 'left', width = 35 },
-    keymaps = {
-        enabled = true,        -- false: no default maps, use <Plug>(Review*) targets
-        comment = 'cc', suggest = 'cs', edit = 'ce', delete = 'cd', reply = 'cr',
-        next_comment = ']C', prev_comment = '[C',
-        next_file = ']f', prev_file = '[f',
-        open_file = 'go', export = 'X', submit = 'S', refresh = 'R',
-        filter_owned = 'O', overview = 'P', close = 'q',
-    },
-    export = {
-        destination = 'buffer',  -- 'buffer' | 'register' | a file path
-                                 -- (a relative path resolves against the repo root)
-        preamble = true,         -- prepend agent-facing instructions to the export
-    },
-    auto_refresh = false,        -- re-read the working tree when nvim regains focus
-    gh = { cmd = 'gh' },
-    signs = { comment = '┃' },
-})
-```
+Redline resumes an existing pending review for the authenticated account when the revision matches. The submission preview includes browser-created drafts. `:Review status` reports queued, blocked, and unacknowledged operations; `:Review sync` retries recovery. If a request might have succeeded, Redline reads the pending review before deciding whether it is safe to continue. Edits outside supported GitHub patch ranges stay local.
 
-Tip: `:set diffopt+=linematch:60` markedly improves diff alignment; redline
-never mutates your `diffopt`.
+If the PR changes, `:Review latest` opens the new revision without overwriting the old workspace. It can carry forward independent edits as unsaved changes for inspection; overlapping changes stay in the original worktree for manual resolution. The handoff list also checks existing drafts against GitHub and offers eligible translated comments for explicit copying. GitHub cannot move a pending review to a different commit. If an older pending review blocks new drafts, use `gx` to inspect it on GitHub, then `r` to recheck. Redline never discards it for you.
 
-## Export format
+Use `:Review export-patch` to preview saved tracked changes and `:write {path}` in the preview to save a patch. The comparison starts at the pinned PR or historical tip, HEAD for a working-tree review, or the merge base for a branch review. It includes the whole tracked diff, not just unsynced hunks. Unsaved buffers and untracked files are excluded.
 
-`:Review export` emits deterministic markdown that mirrors GitHub's
-review-comment fields — stable, so agents and tools can rely on it:
+Reopening a PR or historical target reuses its managed worktree; re-opening the same pinned PR restores its local draft journal. Paths are under `stdpath('data')/redline` and `stdpath('state')/redline`. Redline doesn't automatically remove worktrees. Inspect changes before using Git's ordinary worktree cleanup commands.
 
-````markdown
-# Code review: worktree vs HEAD — 2026-07-05
+The PR overview reads native GitHub stacks, CI checks, and PR metadata. Use `s` to open a stack member, `R` to refresh details, and `gx` to open web details. Some GitHub fields may be unavailable depending on the host and permissions.
 
-## `lua/foo/bar.lua`
+## Agent review workflow
 
-### `lua/foo/bar.lua:42` (RIGHT)
+Set `export = { destination = '.redline/review.md', preamble = true }` and `auto_refresh = true`. Run `:Review`, leave comments, then `:Review export`. Local replies and resolution state are stored outside the project and restored for the same workspace and comparison. Resolved threads are omitted from agent exports. Use `:Review list` to review, reply, edit, or reopen them. The export keeps the GitHub-style `path:line (SIDE)` headings and suggestion fences. Git-ignore `.redline/` if you use an in-repo export destination.
 
-This helper duplicates `util.trim`; reuse it.
-
-### `lua/foo/bar.lua:10-14` (RIGHT)
-
-```suggestion
-local ok, err = pcall(load_config)
-if not ok then
-    return nil, err
-end
-```
-````
-
-- One `##` section per file, in review order; one `###` per comment.
-- The heading is `path:line` (or `path:start-end` for ranges) plus the diff
-  side: `RIGHT` = new code, `LEFT` = base/deleted code.
-- Suggestion bodies keep their ` ```suggestion ` fence — GitHub's own format
-  for proposed replacements of exactly the referenced lines.
-- Comments whose code changed underneath them are marked with a
-  `> outdated` blockquote.
-
-A typical agent loop: review Claude Code's changes, `:Review export`, and tell
-Claude to *"apply the review in the export buffer"*.
-
-## Health
-
-`:checkhealth redline` verifies the Neovim version, git, gh, and auth status.
-
-## License
-
-MIT
+Run `:checkhealth redline` to verify dependencies. See [the v2 design contracts](doc/v2-design.md) for implementation and release gates. `make test` exercises GitHub writes using fixtures, not real PRs.

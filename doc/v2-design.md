@@ -4,7 +4,7 @@
 
 - `:Review` reviews HEAD against the current working tree, including staged, unstaged, untracked, and unsaved edits. `:Review branch <ref>` retains merge-base-to-working-tree behavior.
 - `:Review commit <ref>` uses the first parent (or empty tree for the root commit). `:Review range A..B` uses A as the baseline and B as the tip; A must be an ancestor of B. Historical edits live unstaged at the correct tip in a review worktree. Never switch, stash, stage, or reset the caller's checkout.
-- A PR review opens a pinned, isolated checkout of the real PR head (not GitHub's simulated merge). It displays the GitHub comparison and existing conversations. `:write` is a normal, nonblocking write, then eligible saved edits are synchronized to the viewer's **pending** review. Manual review comments and replies queue on composer confirmation. Only explicit submission publishes anything.
+- A PR review opens a pinned, isolated checkout of the real PR head (not GitHub's simulated merge). It displays the GitHub comparison and existing conversations. `:write` is a normal, nonblocking write, then eligible saved edits are synchronized to the viewer's **pending** review. Manual review comments and replies queue on composer confirmation. Only explicit submission publishes pending review feedback. Explicit edits or deletions of existing remote comments and resolution changes act directly on GitHub.
 - The code window is a normal Neovim window and source buffers have real filenames. Navigation, filetype, LSP, plugins, search, editing, undo, and write hooks belong to Neovim. Dependencies are not automatically installed in a review checkout. Out-of-workspace navigation is allowed, but such files are never uploaded.
 - Inline is the default, `<leader>rd` toggles the optional comparison, and the file navigator is on the right. `<leader>ro` opens target metadata, including CI and native GitHub stacks when available. Keep ordinary editing keys untouched. GitHub activity is shown in the modal, panel, or a non-focusable status chip.
 - An unavailable server must never prevent a file save. Workspaces containing changes and pending intents survive closing. The existing agent export format and repo-relative export destination stay supported.
@@ -20,6 +20,8 @@
 - **UI:** transport and diff providers do not render. UI observes session state, dispatches commands and shows activity tokens. Async results are applied only to the initiating session/generation. Source buffers, window options, and keymaps not owned by Redline remain under the user's control.
 
 ## Release gates
+
+These are requirements, not a claim that every gate has passed. See the [acceptance report](v2-acceptance.md) for the evidence and open work.
 
 1. Ordinary editing, LSP definition/hover, jumplist, and repository search work in both live and detached workspaces. A second tab may show the same buffer without becoming a review.
 2. A native PR checkout can open a changed file, follow a definition to an unchanged file, return, edit, save, toggle split, and undo without touching the original checkout.
