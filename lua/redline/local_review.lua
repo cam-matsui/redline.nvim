@@ -71,18 +71,10 @@ function M.persist(s)
     if not s.local_path or s.closed then
         return
     end
-    local current, err = journal.read(s.local_path)
-    if err or (current and current.revision) ~= s.local_revision then
-        vim.notify('redline: local discussions changed elsewhere; export before closing', vim.log.levels.WARN)
-        return
-    end
-    local revision = (s.local_revision or 0) + 1
-    local ok, problem = journal.write(
-        s.local_path,
-        { version = 1, revision = revision, comments = s.comments, next_id = s.next_comment_id }
-    )
+    local data = { version = 1, revision = s.local_revision, comments = s.comments, next_id = s.next_comment_id }
+    local ok, problem = journal.write(s.local_path, data)
     if ok then
-        s.local_revision = revision
+        s.local_revision = data.revision
     else
         vim.notify('redline: ' .. tostring(problem), vim.log.levels.WARN)
     end

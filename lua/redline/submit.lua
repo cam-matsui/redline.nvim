@@ -17,6 +17,7 @@ end
 local function blocked(s, state)
     local w = s.writer
     return (unsaved(s) and ('Save or undo unsaved changes in ' .. unsaved(s)))
+        or require('redline.save').changed(s)
         or sync.fence(w, state)
         or ((w.data.pause or next(w.data.conflicts) or next(w.data.transforms)) and 'Resolve pending changes with :Review status')
         or (w.data.in_flight and 'A GitHub mutation has an uncertain outcome')
@@ -55,7 +56,7 @@ local function post(s, state, event, body)
     local generation = w.generation
     local function guard(waited, ready)
         local function changed()
-            return s.closed or generation ~= w.generation or unsaved(s) or w.error
+            return s.closed or generation ~= w.generation or unsaved(s) or require('redline.save').changed(s) or w.error
         end
         if changed() then
             return ready(false, 'Review changed; reopen the preview')
@@ -73,7 +74,8 @@ local function post(s, state, event, body)
             then
                 return ready(false, err or 'Pending review changed while queued; reopen the preview')
             end
-            ready(true)
+            local fresh, problem = require('redline.journal').current(w.path, w.data.revision)
+            ready(fresh == true, problem)
         end)
     end
     local function submit(review)
@@ -244,6 +246,10 @@ function M.start(s)
     if path then
         report('Save or undo unsaved changes in ' .. path)
         return
+    end
+    local changed = require('redline.save').changed(s)
+    if changed then
+        return report(changed)
     end
     sync.retry(s, function(ok, err)
         if not ok or s.closed then

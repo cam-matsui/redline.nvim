@@ -37,7 +37,7 @@ local function scenario(change, action)
     gh.pending = function(_, cb)
         calls = calls + 1
         if calls == 2 and change then
-            change(remote)
+            change(remote, s)
         end
         cb(vim.deepcopy(remote))
     end
@@ -137,6 +137,18 @@ describe('review submission', function()
     it('refuses a changed GitHub anchor even when ID, body and timestamp are unchanged', function()
         scenario(function(remote)
             remote.comments.browser.line = 9
+        end, false)
+    end)
+    it('refuses a formatter rewrite after the preview without importing the new bytes', function()
+        scenario(function(_, s)
+            local path = s.root .. '/a.txt'
+            s.writer.data.fingerprints['a.txt'] = vim.fn.sha256('saved' .. string.char(10))
+            vim.fn.writefile({ 'saved' }, path)
+            local save = require('redline.save')
+            eq(nil, save.changed(s))
+            vim.fn.writefile({ 'changed after save' }, path)
+            assert(save.changed(s):find('changed on disk', 1, true))
+            eq({}, s.writer.data.saved)
         end, false)
     end)
     it('refuses a changed authenticated account', function()

@@ -88,6 +88,22 @@ function M.observe(s, buf, event_path)
     require('redline.sync').capture(s, path, bytes, err)
 end
 
+-- A formatter can rewrite the file after BufWritePost. Never turn the new
+-- contents into feedback by reading them during a retry or submission.
+function M.changed(s)
+    if not s.root or not s.writer then
+        return
+    end
+    local native = require('redline.native')
+    for path, digest in pairs(s.writer.data.fingerprints or {}) do
+        local abs = native.regular(s.root, path)
+        local current = abs and M.read(abs)
+        if not current or vim.fn.sha256(current) ~= digest then
+            return path .. ' changed on disk after the last save; inspect and save again before submitting'
+        end
+    end
+end
+
 function M.compile(pr, path, bytes, cb)
     local saved, style = M.decode(bytes)
     if not saved then
