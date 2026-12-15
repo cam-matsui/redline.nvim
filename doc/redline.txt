@@ -81,6 +81,15 @@ The bracket shortcuts are scoped to review panes and skip existing mappings.
 Set keymaps.brackets to false to disable them. Native ]c / [c still work in
 split view. Existing <Plug>(Review*) targets remain available.
 
+COMMENT COMPOSER                                        *redline-composer*
+
+For comments, suggestions, replies, and edits, the composer opens below
+the selected code when there is room. Near the bottom or in a short split,
+it moves or shrinks to keep the selected lines and expanded discussion
+visible where space permits. Confirm with CTRL-S or <CR> in Normal mode.
+One <Esc> leaves Insert mode; q, two <Esc> presses in Normal mode, or closing
+the composer cancels. The submission form edits pending drafts in place.
+
 WORKSPACES                                                *redline-workspaces*
 
 Working-tree and branch reviews use the existing checkout. Historical reviews

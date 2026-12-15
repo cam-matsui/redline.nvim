@@ -78,6 +78,8 @@ In inline view, deleted rows start at the same code column as the editable lines
 
 The changed-files sidebar shows just the active shortcut for opening the full shortcuts pane (by default, `<leader>r?`).
 
+The comment composer opens below the selected code when there is room, or moves above or shrinks to keep the code and expanded discussion visible where space permits. This applies to new comments, suggestions, replies, and edits. Confirm with `Ctrl-s` or normal-mode `Enter`. One `Esc` leaves insert mode; `q`, two `Esc` presses in normal mode, or closing the composer cancels.
+
 ## GitHub drafts and updates
 
 Open **`<leader>rs`** or `:Review submit` to review everything in one window. It shows your account, the pinned commit, pending GitHub comments (including browser drafts), and any local-only files that won’t be sent.
