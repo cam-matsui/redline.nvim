@@ -48,6 +48,10 @@ local function redraw(w, text, error)
 end
 
 local function persist(w)
+    if w.invalid then
+        w.error = w.invalid
+        return false
+    end
     local ok, err = journal.write(w.path, w.data)
     if not ok then
         w.error = 'Cannot persist pending review: ' .. tostring(err)
@@ -62,6 +66,14 @@ function M.attach(s)
     local w = M.writers[path]
     if not w then
         local data, err = journal.read(path)
+        if data then
+            for _, k in ipairs({ 'wanted', 'owned', 'saved', 'blocked', 'submitted' }) do
+                if type(data[k]) ~= 'table' then
+                    data, err = nil, 'Incomplete pending journal; inspect before continuing: ' .. path
+                    break
+                end
+            end
+        end
         w = {
             data = data or { version = 1, wanted = {}, owned = {}, saved = {}, blocked = {}, submitted = {} },
             pr = s.pr,
@@ -69,8 +81,10 @@ function M.attach(s)
             key = key,
             sessions = {},
             error = err,
+            invalid = err,
             generation = 0,
         }
+        w.data.fingerprints = w.data.fingerprints or {}
         w.data.approved_removals = w.data.approved_removals or {}
         w.data.dismissed = w.data.dismissed or {}
         w.data.transforms = w.data.transforms or {}
@@ -591,6 +605,7 @@ function M.capture(s, path, bytes, err)
     local w = writer(s)
     w.generation = w.generation + 1
     w.data.saved[path] = { bytes = bytes, error = err or 'Cannot read saved file', generation = w.generation }
+    w.data.fingerprints[path] = bytes and vim.fn.sha256(bytes) or nil
     w.dirty = true
     if persist(w) then
         schedule(w)
@@ -704,6 +719,10 @@ function M.status(s)
         ),
         'Draft journal: ' .. w.path,
     }
+    local changed = require('redline.save').changed(s)
+    if changed then
+        lines[#lines + 1] = changed
+    end
     for path, problem in pairs(w.data.blocked) do
         lines[#lines + 1] = path .. ': ' .. problem
     end
@@ -720,6 +739,11 @@ function M.mark_submitted(w, batch)
         end
         if p.generated then
             w.data.submitted[key] = require('redline.suggestions').body(p.replacement)
+        end
+    end
+    for path in pairs(w.data.fingerprints) do
+        if not w.data.saved[path] then
+            w.data.fingerprints[path] = nil
         end
     end
     w.data.review, w.data.in_flight, w.data.owned = nil, nil, {}
