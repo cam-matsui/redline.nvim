@@ -1,406 +1,422 @@
----Comment model and actions. The comment list on the session is the source
----of truth; extmarks are ephemeral view state redrawn by ui/threads.lua.
----
----Fields deliberately mirror GitHub's review-comment API (path, line, side,
----start_line, start_side, body) so a draft can be exported as markdown or
----submitted as a PR review comment without translation.
-
+-- Canonical anchors are immutable for PRs. Display positions are projections.
 local M = {}
+local session = require('redline.session')
+local coords = require('redline.coordinates')
+local suggestions = require('redline.suggestions')
 
----@class redline.RemoteMeta
----@field gh_id integer
----@field author string
----@field in_reply_to integer|nil
----@field created_at string
-
----@class redline.Comment
----@field id integer session-local id
----@field path string repo-relative path → GitHub `path`
----@field line integer end (or only) line → GitHub `line`
----@field side 'LEFT'|'RIGHT' → GitHub `side`
----@field start_line integer|nil first line of a multi-line comment → GitHub `start_line`
----@field start_side 'LEFT'|'RIGHT'|nil → GitHub `start_side`
----@field body string markdown; suggestions embed a ```suggestion fence
----@field kind 'comment'|'suggestion'
----@field state 'draft'|'submitted'|'outdated' outdated = anchor lines changed underneath it
----@field reply_to integer|nil gh_id of the remote comment this draft replies to
----@field remote redline.RemoteMeta|nil set for comments fetched from GitHub
-
----Resolve the review context from the current buffer.
----@return { session: redline.Session, buf: integer, side: 'LEFT'|'RIGHT', path: string }|nil
 local function context()
-    local session = require('redline.session').current
-    local side, path = vim.b.redline_side, vim.b.redline_path
-    if not session or not side or not path then
-        vim.notify('redline: place the cursor in a review diff buffer first', vim.log.levels.WARN)
-        return nil
-    end
-    return { session = session, buf = vim.api.nvim_get_current_buf(), side = side, path = path }
-end
-
----@param fields table partial redline.Comment
-local function create(session, fields)
-    fields.id = session.next_comment_id
-    session.next_comment_id = session.next_comment_id + 1
-    fields.state = fields.state or 'draft'
-    fields.kind = fields.kind or 'comment'
-    table.insert(session.comments, fields)
-    require('redline.session').redraw()
-end
-
----@param lines string[]
----@return string|nil nil when the input is effectively empty
-local function body_of(lines)
-    local body = table.concat(lines, '\n'):gsub('%s+$', '')
-    return body ~= '' and body or nil
-end
-
----Add a comment. With no arguments, comments on the cursor line.
----@param line1? integer
----@param line2? integer
-function M.add(line1, line2)
-    local ctx = context()
+    local ctx = session.context()
     if not ctx then
+        vim.notify('redline: place the cursor in a reviewed file', vim.log.levels.WARN)
+    end
+    return ctx
+end
+
+local function change(s, c)
+    if s.pr then
+        require('redline.sync').manual(s, c)
+    end
+    session.redraw(s)
+end
+
+local function create(s, c)
+    if s.closed then
         return
     end
-    line1 = line1 or vim.api.nvim_win_get_cursor(0)[1]
-    line2 = line2 or line1
-    if line1 > line2 then
-        line1, line2 = line2, line1
+    c.id, c.state, c.kind = s.next_comment_id, 'draft', c.kind or 'comment'
+    s.next_comment_id = s.next_comment_id + 1
+    s.comments[#s.comments + 1] = c
+    change(s, c)
+end
+
+local function canonical(ctx, first, last, file)
+    local s = ctx.session
+    if not s.pr then
+        return first, last, true
+    end
+    local shown = s.shown
+    if not shown or shown.entry.path ~= ctx.path or not shown.entry.verified then
+        vim.notify('redline: file does not have a verified PR anchor')
+        return
+    end
+    if file then
+        return nil, nil, true
+    end
+    if ctx.side == 'RIGHT' then
+        local live = vim.api.nvim_buf_get_lines(ctx.buf, 0, -1, false)
+        first, last = coords.range(coords.hunks(shown.pinned or {}, live), first, last, true)
+    end
+    local patch = s.pr.patches[ctx.path]
+    if
+        not suggestions.valid(
+            suggestions.eligible(patch, ctx.side, ctx.side == 'RIGHT' and shown.pinned or shown.base),
+            first,
+            last
+        )
+    then
+        vim.notify('redline: no verified GitHub line range here; try :Review comment-file')
+        return
+    end
+    return first, last, true
+end
+
+local function compose(ctx, first, last, file, suggestion)
+    local line = vim.api.nvim_win_get_cursor(0)[1]
+    first, last = first or line, last or first or line
+    if first > last then
+        first, last = last, first
+    end
+    local a, b, ok = canonical(ctx, first, last, file)
+    if not ok then
+        return
+    end
+    local title = (' %s:%s '):format(ctx.path, file and 'file' or a == b and tostring(a) or a .. '–' .. b)
+    local seed
+    if suggestion then
+        if ctx.side ~= 'RIGHT' then
+            vim.notify('redline: suggestions require the right side')
+            return
+        end
+        seed = vim.split(
+            suggestions.body(vim.api.nvim_buf_get_lines(ctx.buf, first - 1, last, false)),
+            '\n',
+            { plain = true }
+        )
     end
     require('redline.ui.input').open({
-        title = (' %s:%d%s (%s) '):format(ctx.path, line1, line2 ~= line1 and ('-' .. line2) or '', ctx.side),
+        title = title,
+        initial = seed,
+        cursor = seed and { 2, 0 },
         on_confirm = function(lines)
-            local body = body_of(lines)
-            if not body then
+            local body = table.concat(lines, '\n')
+            if vim.trim(body) == '' then
                 return
             end
             create(ctx.session, {
                 path = ctx.path,
                 side = ctx.side,
-                line = line2,
-                start_line = line1 ~= line2 and line1 or nil,
-                start_side = line1 ~= line2 and ctx.side or nil,
+                line = not file and b or nil,
+                start_line = not file and a ~= b and a or nil,
+                start_side = not file and a ~= b and ctx.side or nil,
+                subject_type = file and 'FILE' or 'LINE',
                 body = body,
+                kind = suggestion and 'suggestion' or 'comment',
             })
         end,
     })
 end
 
----Comment on the last visual selection ('< and '> marks).
+function M.add(first, last, file)
+    local ctx = context()
+    if ctx then
+        compose(ctx, first, last, file, false)
+    end
+end
 function M.add_visual()
     M.add(vim.fn.line("'<"), vim.fn.line("'>"))
 end
-
----Suggest a change: like a comment, but the input is prefilled with a
----```suggestion fence containing the selected lines for editing.
----@param line1 integer
----@param line2 integer
-function M.suggest(line1, line2)
+function M.suggest(first, last)
     local ctx = context()
-    if not ctx then
-        return
+    if ctx then
+        compose(ctx, first, last, false, true)
     end
-    if ctx.side ~= 'RIGHT' then
-        vim.notify('redline: suggestions must target the new (right) side', vim.log.levels.WARN)
-        return
-    end
-    if line1 > line2 then
-        line1, line2 = line2, line1
-    end
-    local current = vim.api.nvim_buf_get_lines(ctx.buf, line1 - 1, line2, false)
-    local initial = { '```suggestion' }
-    vim.list_extend(initial, current)
-    table.insert(initial, '```')
-    require('redline.ui.input').open({
-        title = (' suggest %s:%d%s '):format(ctx.path, line1, line2 ~= line1 and ('-' .. line2) or ''),
-        initial = initial,
-        cursor = { 2, 0 },
-        on_confirm = function(lines)
-            local body = body_of(lines)
-            if not body then
-                return
-            end
-            create(ctx.session, {
-                path = ctx.path,
-                side = 'RIGHT',
-                line = line2,
-                start_line = line1 ~= line2 and line1 or nil,
-                start_side = line1 ~= line2 and 'RIGHT' or nil,
-                body = body,
-                kind = 'suggestion',
-            })
-        end,
-    })
 end
-
----Suggest from the last visual selection.
 function M.suggest_visual()
     M.suggest(vim.fn.line("'<"), vim.fn.line("'>"))
 end
 
----Comment under the cursor (drafts before remote comments).
----@return redline.Comment|nil
 function M.at_cursor()
     local ctx = context()
     if not ctx then
-        return nil
+        return
     end
-    local lnum = vim.api.nvim_win_get_cursor(0)[1]
-    local found = nil
+    local line = vim.api.nvim_win_get_cursor(0)[1]
+    local found
     for _, c in ipairs(ctx.session.comments) do
-        if c.path == ctx.path and c.side == ctx.side and lnum >= (c.start_line or c.line) and lnum <= c.line then
-            if not c.remote then
-                return c
+        if c.path == ctx.path and c.side == ctx.side then
+            local a, b = session.display(ctx.session, c)
+            if a and b and line >= a and line <= b then
+                if not c.remote and not c.reply_to then
+                    return c
+                end
+                found = found or c
             end
-            found = found or c
         end
     end
     return found
 end
 
----Warn instead of silently doing nothing when there is no comment to act on.
----@return redline.Comment|nil
-local function required_at_cursor()
+local function required()
     local c = M.at_cursor()
     if not c then
-        vim.notify(
-            'redline: no comment under the cursor (its lines are highlighted; note LEFT/RIGHT sides are separate)',
-            vim.log.levels.WARN
-        )
+        vim.notify('redline: no discussion under cursor; try :Review list')
     end
     return c
 end
 
+function M.remove(s, c)
+    for i, item in ipairs(s.comments) do
+        if item == c then
+            table.remove(s.comments, i)
+            break
+        end
+    end
+    if s.pr then
+        require('redline.sync').remove(s, c)
+    end
+    session.redraw(s)
+end
+
 function M.edit_at_cursor()
-    local c = required_at_cursor()
+    local c, s = required(), session.current
     if not c then
         return
     end
-    if c.remote then
-        vim.notify('redline: cannot edit a comment fetched from GitHub', vim.log.levels.WARN)
+    if c.remote and not c.remote.can_update then
+        vim.notify('redline: this comment cannot be edited')
         return
     end
-    local session = require('redline.session').current
+    local starting = c.generated and (c.prose or '') or c.body
     require('redline.ui.input').open({
-        title = (' edit %s:%d '):format(c.path, c.line),
-        initial = vim.split(c.body, '\n', { plain = true }),
+        title = c.generated and ' Explain suggestion ' or ' Edit comment ',
+        initial = vim.split(starting, '\n', { plain = true }),
         on_confirm = function(lines)
-            local body = body_of(lines)
-            if body then
+            local body = table.concat(lines, '\n')
+            if c.generated then
+                require('redline.sync').explain(s, c, body)
+            elseif c.remote then
+                if vim.trim(body) == '' then
+                    return
+                end
+                require('redline.github').mutate(
+                    s.pr,
+                    'update',
+                    { pullRequestReviewCommentId = c.remote.node_id, body = body },
+                    function(result, err)
+                        if result then
+                            c.body = body
+                            session.redraw(s)
+                        else
+                            vim.notify('redline: ' .. tostring(err))
+                        end
+                    end
+                )
+            elseif vim.trim(body) ~= '' then
                 c.body = body
-                require('redline.session').redraw()
-            elseif session then
-                M.remove(session, c)
+                change(s, c)
             end
         end,
     })
 end
 
 function M.delete_at_cursor()
-    local c = required_at_cursor()
+    local c, s = required(), session.current
     if not c then
         return
     end
-    if c.remote then
-        vim.notify('redline: cannot delete a comment fetched from GitHub', vim.log.levels.WARN)
+    if not c.remote then
+        M.remove(s, c)
         return
     end
-    M.remove(require('redline.session').current, c)
-    vim.notify(('redline: deleted comment at %s:%d'):format(c.path, c.line))
+    if not c.remote.can_delete then
+        vim.notify('redline: this comment cannot be deleted')
+        return
+    end
+    if vim.fn.confirm('Delete this GitHub comment?', '&Delete\n&Cancel', 2) ~= 1 then
+        return
+    end
+    require('redline.github').mutate(s.pr, 'delete', { id = c.remote.node_id }, function(result, err)
+        if result then
+            M.remove(s, c)
+        else
+            vim.notify('redline: ' .. tostring(err))
+        end
+    end)
 end
 
----Reply to the (remote) comment thread under the cursor.
 function M.reply_at_cursor()
-    local ctx = context()
-    if not ctx then
+    local ctx, c = context(), M.at_cursor()
+    if not ctx or not c or not c.remote or not c.remote.thread_id or c.viewer_can_reply == false then
+        vim.notify('redline: no replyable GitHub thread under cursor')
         return
     end
-    local c = M.at_cursor()
-    if not c or not (c.remote and c.remote.gh_id) then
-        vim.notify('redline: no GitHub comment thread under the cursor to reply to', vim.log.levels.WARN)
+    M.reply(c, ctx.session)
+end
+
+function M.reply(c, s)
+    if not c.remote or not c.remote.thread_id or c.viewer_can_reply == false then
         return
     end
-    local root_id = c.remote.in_reply_to or c.remote.gh_id
-    -- Open the reply box beneath the whole thread, not the cursor line: the
-    -- thread renders as virtual lines under c.line, so drop past them.
-    local anchor = {
-        win = vim.api.nvim_get_current_win(),
-        line = c.line,
-        below = require('redline.ui.threads').thread_height(ctx.buf, c.line),
-    }
     require('redline.ui.input').open({
-        title = (' reply to @%s '):format(c.remote.author),
-        anchor = anchor,
+        title = ' Reply to @' .. c.remote.author .. ' ',
         on_confirm = function(lines)
-            local body = body_of(lines)
-            if not body then
-                return
+            local body = table.concat(lines, '\n')
+            if vim.trim(body) ~= '' then
+                create(s, {
+                    path = c.path,
+                    side = c.side,
+                    line = c.line,
+                    start_line = c.start_line,
+                    subject_type = c.subject_type,
+                    body = body,
+                    reply_to = c.remote.thread_id,
+                })
             end
-            create(ctx.session, {
-                path = c.path,
-                side = c.side,
-                line = c.line,
-                body = body,
-                reply_to = root_id,
-            })
         end,
     })
 end
 
----@param session redline.Session
----@param comment redline.Comment
-function M.remove(session, comment)
-    for i, c in ipairs(session.comments) do
-        if c == comment then
-            table.remove(session.comments, i)
-            break
-        end
+function M.resolve_at_cursor()
+    local c, s = required(), session.current
+    if not c or not s.pr or not c.remote or not c.remote.thread_id then
+        return
     end
-    require('redline.session').redraw()
+    if c.is_resolved and not c.viewer_can_unresolve or not c.is_resolved and not c.viewer_can_resolve then
+        vim.notify('redline: GitHub does not allow changing this thread')
+        return
+    end
+    require('redline.github').mutate(
+        s.pr,
+        c.is_resolved and 'unresolve' or 'resolve',
+        { threadId = c.remote.thread_id },
+        function(result, err)
+            if not result then
+                vim.notify('redline: ' .. tostring(err))
+                return
+            end
+            for _, item in ipairs(s.comments) do
+                if item.remote and item.remote.thread_id == result.id then
+                    item.is_resolved = result.isResolved
+                end
+            end
+            session.redraw(s)
+        end
+    )
 end
 
----All comments in review order: file order, then line, drafts stable.
----@param session redline.Session
----@param predicate? fun(c: redline.Comment): boolean
----@return redline.Comment[]
-function M.ordered(session, predicate)
-    local file_order = {}
-    for i, entry in ipairs(session.files) do
-        file_order[entry.path] = i
+function M.ordered(s, predicate)
+    local indexes = {}
+    for i, e in ipairs(s.files) do
+        indexes[e.path] = i
     end
     local list = vim.tbl_filter(function(c)
-        return (not predicate or predicate(c)) and file_order[c.path] ~= nil
-    end, session.comments)
+        return not predicate or predicate(c)
+    end, s.comments)
     table.sort(list, function(a, b)
+        local ai, bi = indexes[a.path] or math.huge, indexes[b.path] or math.huge
+        if ai ~= bi then
+            return ai < bi
+        end
         if a.path ~= b.path then
-            return file_order[a.path] < file_order[b.path]
+            return a.path < b.path
         end
-        if a.line ~= b.line then
-            return a.line < b.line
+        if (a.line or 0) ~= (b.line or 0) then
+            return (a.line or 0) < (b.line or 0)
         end
-        return a.id < b.id
+        return tostring(a.id) < tostring(b.id)
     end)
     return list
 end
 
----Jump to the next/previous comment, crossing file boundaries.
----@param dir 1|-1
-function M.jump(dir)
-    local session = require('redline.session').current
-    if not session then
+function M.goto_comment(c)
+    local s = session.current
+    if not s then
         return
     end
-    local list = M.ordered(session)
-    if #list == 0 then
-        vim.notify('redline: no comments yet', vim.log.levels.INFO)
-        return
-    end
-    local cur_path = session.files[session.file_index] and session.files[session.file_index].path
-    local cur_line = vim.b.redline_path and vim.api.nvim_win_get_cursor(0)[1] or 0
-
-    -- Find the first comment strictly after (or before) the cursor position.
-    local file_order = {}
-    for i, entry in ipairs(session.files) do
-        file_order[entry.path] = i
-    end
-    local target = nil
-    if dir == 1 then
-        for _, c in ipairs(list) do
-            local fo = file_order[c.path]
-            if fo > (file_order[cur_path] or 0) or (c.path == cur_path and c.line > cur_line) then
-                target = c
-                break
-            end
+    if c.is_outdated or c.state == 'outdated' or c.subject_type == 'FILE' then
+        local options = { 'Read discussion' }
+        if c.remote and c.viewer_can_reply then
+            options[2] = 'Reply'
         end
-        target = target or list[1] -- wrap
-    else
-        for i = #list, 1, -1 do
-            local c = list[i]
-            local fo = file_order[c.path]
-            if fo < (file_order[cur_path] or math.huge) or (c.path == cur_path and c.line < cur_line) then
-                target = c
-                break
+        vim.ui.select(
+            options,
+            { prompt = c.path .. ':' .. tostring(c.original_line or c.line or 'file') },
+            function(choice)
+                if choice == 'Reply' then
+                    M.reply(c, s)
+                elseif choice then
+                    require('redline.ui.overview').show(vim.split(c.body, '\n', { plain = true }), {}, ' Discussion ')
+                end
             end
-        end
-        target = target or list[#list]
-    end
-    M.goto_comment(target)
-end
-
----@param comment redline.Comment
-function M.goto_comment(comment)
-    local session = require('redline.session').current
-    if not session then
+        )
         return
     end
-    for i, entry in ipairs(session.files) do
-        if entry.path == comment.path then
-            require('redline.session').goto_file(i, function()
-                local renderer = require('redline.render').get(require('redline.config').get().view)
-                local buf = renderer.target_buf(session, comment.side)
-                local win = comment.side == 'LEFT' and session.layout.left_win or session.layout.right_win
-                if vim.api.nvim_win_is_valid(win) then
+    for i, e in ipairs(s.files) do
+        if e.path == c.path then
+            if c.side == 'LEFT' then
+                s.mode = 'split'
+            end
+            session.goto_file(i, function()
+                local win = c.side == 'LEFT' and s.layout.left_win or s.layout.right_win
+                local _, line = session.display(s, c)
+                if
+                    win
+                    and vim.api.nvim_win_is_valid(win)
+                    and vim.api.nvim_get_current_tabpage() == s.layout.tabpage
+                then
                     vim.api.nvim_set_current_win(win)
-                    local last = vim.api.nvim_buf_line_count(buf)
-                    vim.api.nvim_win_set_cursor(win, { math.min(comment.line, last), 0 })
+                    if line then
+                        pcall(vim.api.nvim_win_set_cursor, win, { line, 0 })
+                    end
                 end
             end)
             return
         end
     end
-    vim.notify('redline: comment file is no longer in the review', vim.log.levels.WARN)
+    vim.notify('redline: discussion file has left the review')
 end
 
----vim.ui.select picker over all draft comments.
+function M.jump(delta)
+    local s = session.current
+    if not s then
+        return
+    end
+    local list = M.ordered(s)
+    if #list == 0 then
+        vim.notify('redline: no discussions')
+        return
+    end
+    s.discussion_index = ((s.discussion_index or (delta > 0 and 0 or 1)) - 1 + delta) % #list + 1
+    M.goto_comment(list[s.discussion_index])
+end
+
 function M.pick()
-    local session = require('redline.session').current
-    if not session then
+    local s = session.current
+    if not s then
         return
     end
-    local drafts = M.ordered(session, function(c)
-        return c.state ~= 'submitted'
-    end)
-    if #drafts == 0 then
-        vim.notify('redline: no draft comments', vim.log.levels.INFO)
-        return
-    end
-    vim.ui.select(drafts, {
-        prompt = 'Review comments',
+    vim.ui.select(M.ordered(s), {
+        prompt = 'Review discussions',
         format_item = function(c)
-            local first = c.body:match('[^\n]*')
-            return ('%s:%d %s%s'):format(c.path, c.line, c.kind == 'suggestion' and '[suggestion] ' or '', first)
+            local badge = c.is_outdated and '[outdated] '
+                or c.is_resolved and '[resolved] '
+                or c.kind == 'suggestion' and '[suggestion] '
+                or ''
+            return ('%s:%s %s%s'):format(c.path, c.line or c.original_line or 'file', badge, c.body:match('[^\n]*'))
         end,
     }, function(choice)
-        if choice then
+        if choice and not s.closed then
             M.goto_comment(choice)
         end
     end)
 end
 
----Redraw comment decorations for the currently shown file.
----@param session redline.Session
-function M.decorate(session)
-    require('redline.ui.threads').decorate(session)
+function M.decorate(s)
+    session.redraw(s)
 end
+M.diff_hunks = coords.hunks
+M.remap_line = coords.line
 
----Remap comment anchors after the working tree changed: diff the head lines
----as last shown against the current head lines and shift comment lines
----through the hunks. Comments whose lines were rewritten become 'outdated'.
----@param session redline.Session
----@param done fun()
-function M.remap(session, done)
-    local paths = {}
-    for _, c in ipairs(session.comments) do
-        if c.side == 'RIGHT' and not c.remote and session.head_snapshots[c.path] then
+function M.remap(s, done)
+    local entries, paths = {}, {}
+    for _, e in ipairs(s.files) do
+        entries[e.path] = e
+    end
+    for _, c in ipairs(s.comments) do
+        if c.side == 'RIGHT' and not c.remote and c.line and s.head_snapshots[c.path] then
             paths[c.path] = true
         end
     end
-    local entry_by_path = {}
-    for _, entry in ipairs(session.files) do
-        entry_by_path[entry.path] = entry
-    end
-
     local queue = vim.tbl_keys(paths)
     local function step()
         local path = table.remove(queue)
@@ -408,71 +424,33 @@ function M.remap(session, done)
             done()
             return
         end
-        local entry = entry_by_path[path]
-        if not entry then
-            -- File left the diff entirely; its comments are outdated.
-            for _, c in ipairs(session.comments) do
-                if c.path == path and not c.remote then
-                    c.state = 'outdated'
-                end
-            end
-            step()
-            return
-        end
-        session.source.get_content(entry, function(_, head)
-            local old = session.head_snapshots[path]
-            if head and old then
-                local hunks = M.diff_hunks(old, head)
-                for _, c in ipairs(session.comments) do
-                    if c.path == path and c.side == 'RIGHT' and not c.remote then
-                        local new_line = M.remap_line(hunks, c.line)
-                        local new_start = c.start_line and M.remap_line(hunks, c.start_line) or nil
-                        if new_line and (not c.start_line or new_start) then
-                            c.line = new_line
-                            c.start_line = new_start
-                        else
-                            c.state = 'outdated'
-                        end
+        local function reanchor(head)
+            local map = head and coords.hunks(s.head_snapshots[path], head)
+            for _, c in ipairs(s.comments) do
+                if c.path == path and c.side == 'RIGHT' and c.line and not c.remote and c.state ~= 'outdated' then
+                    local a, b
+                    if map then
+                        a, b = coords.range(map, c.start_line or c.line, c.line)
+                    end
+                    if a then
+                        c.line, c.start_line = b, a ~= b and a or nil
+                    else
+                        c.state = 'outdated'
                     end
                 end
-                session.head_snapshots[path] = vim.deepcopy(head)
             end
+            s.head_snapshots[path] = head
             step()
-        end)
-    end
-    step()
-end
-
----@param old string[]
----@param new string[]
----@return integer[][] vim.diff index hunks {start_a, count_a, start_b, count_b}
-function M.diff_hunks(old, new)
-    local a = table.concat(old, '\n') .. '\n'
-    local b = table.concat(new, '\n') .. '\n'
-    return vim.diff(a, b, { result_type = 'indices' }) --[[@as integer[][] ]]
-end
-
----Map a line number in `old` through diff hunks to its line in `new`.
----Returns nil when the line itself was changed or removed.
----@param hunks integer[][]
----@param line integer
----@return integer|nil
-function M.remap_line(hunks, line)
-    local offset = 0
-    for _, h in ipairs(hunks) do
-        local start_a, count_a, _, count_b = h[1], h[2], h[3], h[4]
-        if count_a == 0 then
-            -- Pure insertion after old line start_a.
-            if line > start_a then
-                offset = offset + count_b
-            end
-        elseif line >= start_a and line < start_a + count_a then
-            return nil -- line was rewritten or deleted
-        elseif line >= start_a + count_a then
-            offset = offset + (count_b - count_a)
+        end
+        if entries[path] then
+            s.source.get_content(entries[path], function(_, head)
+                reanchor(head)
+            end)
+        else
+            reanchor(nil)
         end
     end
-    return line + offset
+    step()
 end
 
 return M

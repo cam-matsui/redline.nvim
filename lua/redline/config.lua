@@ -22,7 +22,7 @@ local M = {}
 ---@field close string
 
 ---@class redline.Config
----@field view 'split' renderer to use ('unified' is reserved for a future release)
+---@field view 'inline'|'split' initial review view
 ---@field default_base string|nil base ref for `:Review branch`; nil auto-detects origin/HEAD
 ---@field panel { position: 'left'|'right', width: integer }
 ---@field keymaps redline.KeymapConfig buffer-local mappings, only set in review buffers
@@ -33,27 +33,32 @@ local M = {}
 
 ---@type redline.Config
 local defaults = {
-    view = 'split',
+    view = 'inline',
     default_base = nil,
-    panel = { position = 'left', width = 35 },
+    panel = { position = 'right', width = 38 },
     keymaps = {
         enabled = true,
-        comment = 'cc',
-        suggest = 'cs',
-        edit = 'ce',
-        delete = 'cd',
-        reply = 'cr',
+        comment = '<leader>rc',
+        suggest = '<leader>rg',
+        edit = '<leader>re',
+        delete = '<leader>rD',
+        reply = '<leader>rr',
         next_comment = ']C',
         prev_comment = '[C',
         next_file = ']f',
         prev_file = '[f',
-        open_file = 'go',
-        export = 'X',
-        submit = 'S',
-        refresh = 'R',
-        filter_owned = 'O',
-        overview = 'P',
-        close = 'q',
+        open_file = '<leader>rb',
+        export = '<leader>rX',
+        submit = '<leader>rs',
+        refresh = '<leader>rR',
+        filter_owned = '<leader>rm',
+        overview = '<leader>ro',
+        close = '<leader>rq',
+        split = '<leader>rd',
+        files = '<leader>rf',
+        sync = '<leader>ry',
+        resolve = '<leader>rx',
+        toggle_threads = '<leader>rt',
     },
     export = { destination = 'buffer', preamble = true },
     auto_refresh = false,
@@ -94,13 +99,16 @@ function M.setup(opts)
     options = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
     vim.validate('view', options.view, function(v)
         return require('redline.render').renderers[v] ~= nil
-    end, "a registered renderer ('split')")
+    end, "a registered renderer ('inline' or 'split')")
     vim.validate('panel.width', options.panel.width, 'number')
     vim.validate('export.destination', options.export.destination, 'string')
     vim.validate('export.preamble', options.export.preamble, 'boolean')
     vim.validate('auto_refresh', options.auto_refresh, 'boolean')
     vim.validate('keymaps.enabled', options.keymaps.enabled, 'boolean')
     vim.validate('gh.cmd', options.gh.cmd, 'string')
+    if vim.g.loaded_redline then
+        require('redline.command').install_defaults()
+    end
 end
 
 ---@return redline.Config

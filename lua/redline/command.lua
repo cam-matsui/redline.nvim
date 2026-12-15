@@ -1,68 +1,125 @@
----:Review subcommand dispatch, completion, <Plug> mappings, and the
----buffer-local default keymaps applied to review buffers.
-
 local M = {}
 
----Start a local (git) review.
----@param kind 'worktree'|'branch'
----@param ref string|nil base ref for branch reviews
+local function session()
+    return require('redline.session')
+end
+local function need()
+    local s = session().current
+    if not s then
+        vim.notify('redline: no active review', vim.log.levels.WARN)
+    end
+    return s
+end
+
 local function start_local(kind, ref)
     require('redline.git').root(function(root)
         if not root then
-            return -- git already reported the error (not a repo)
+            return
         end
         local function begin(src)
             if src then
-                require('redline.session').start(src, root)
+                session().start(src, root)
             end
         end
-        if kind == 'worktree' then
-            require('redline.source.worktree').create(root, begin)
-        else
+        if kind == 'branch' then
             require('redline.source.branch').create(ref, root, begin)
+        else
+            require('redline.source.worktree').create(root, begin)
         end
     end)
 end
 
----Require an active session, or explain how to start one.
----@return redline.Session|nil
-local function need_session()
-    local session = require('redline.session').current
-    if not session then
-        vim.notify('redline: no active review (start one with :Review)', vim.log.levels.WARN)
-    end
-    return session
+local function start_history(kind, ref)
+    local git = require('redline.git')
+    git.root(function(root)
+        if not root then
+            return
+        end
+        local function start(base, head, inclusive)
+            require('redline.source.history').create(root, base, head, function(src, err)
+                if src then
+                    session().start(src, src.workspace.root)
+                else
+                    vim.notify('redline: ' .. tostring(err), vim.log.levels.ERROR)
+                end
+            end, inclusive)
+        end
+        if ref then
+            if kind == 'commit' then
+                start(ref)
+                return
+            end
+            local a, b = ref:match('^([^%.].-)%.%.([^%.].*)$')
+            if not a then
+                vim.notify('redline: expected :Review range A..B')
+                return
+            end
+            start(a, b)
+            return
+        end
+        git.run({ 'log', '--first-parent', '-200', '--format=%H %s' }, { cwd = root }, function(entries)
+            if not entries then
+                return
+            end
+            local function pick(options, prompt, cb)
+                vim.ui.select(options, {
+                    prompt = prompt,
+                    format_item = function(line)
+                        return line:sub(1, 8) .. '  ' .. (line:match('^%S+ (.*)$') or '')
+                    end,
+                }, function(choice, index)
+                    if choice then
+                        cb(choice:match('^%S+'), index)
+                    end
+                end)
+            end
+            if kind == 'commit' then
+                pick(entries, 'Review commit', function(oid)
+                    start(oid)
+                end)
+                return
+            end
+            pick(entries, 'Last commit (inclusive)', function(tip, index)
+                pick(vim.list_slice(entries, index), 'First commit (inclusive)', function(first)
+                    start(first, tip, true)
+                end)
+            end)
+        end)
+    end)
 end
 
----Open the real file behind the RIGHT diff buffer at the cursor line.
-local function open_real_file()
-    local session = need_session()
-    if not session then
+local function comments()
+    return require('redline.comments')
+end
+local function back()
+    local s = need()
+    if not s then
         return
     end
-    local path = vim.b.redline_path
-    if not path then
-        vim.notify('redline: not in a review diff buffer', vim.log.levels.WARN)
-        return
+    session().goto_file(s.file_index)
+end
+local function files()
+    local s = need()
+    if s then
+        require('redline.render.split').panel(s)
     end
-    if not session.root then
-        vim.notify('redline: no local clone of this PR to open files from', vim.log.levels.WARN)
-        return
+end
+local function split()
+    local s = need()
+    if s then
+        require('redline.render.split').toggle(s)
     end
-    local entry = session.files[session.file_index]
-    if entry and entry.status == 'D' then
-        vim.notify('redline: file was deleted', vim.log.levels.WARN)
-        return
-    end
-    local line = vim.api.nvim_win_get_cursor(0)[1]
-    vim.cmd('tab drop ' .. vim.fn.fnameescape(session.root .. '/' .. path))
-    pcall(vim.api.nvim_win_set_cursor, 0, { line, 0 })
 end
 
----@type table<string, fun(cmd: table)>
 local subcommands = {
     branch = function(cmd)
         start_local('branch', cmd.fargs[2])
+    end,
+    commit = function(cmd)
+        start_history('commit', cmd.fargs[2])
+    end,
+    range = function(cmd)
+        start_history('range', cmd.fargs[2])
     end,
     pr = function(cmd)
         require('redline.source.pr').start(cmd.fargs[2])
@@ -71,37 +128,42 @@ local subcommands = {
         require('redline.source.pr').requests()
     end,
     comment = function(cmd)
-        local comments = require('redline.comments')
         if cmd.range > 0 then
-            comments.add(cmd.line1, cmd.line2)
+            comments().add(cmd.line1, cmd.line2)
         else
-            comments.add()
+            comments().add()
         end
+    end,
+    ['comment-file'] = function()
+        comments().add(nil, nil, true)
     end,
     suggest = function(cmd)
-        if cmd.range == 0 then
-            vim.notify('redline: select the lines to suggest a change for', vim.log.levels.WARN)
-            return
+        if cmd.range > 0 then
+            comments().suggest(cmd.line1, cmd.line2)
+        else
+            vim.notify('redline: select a line range')
         end
-        require('redline.comments').suggest(cmd.line1, cmd.line2)
     end,
     edit = function()
-        require('redline.comments').edit_at_cursor()
+        comments().edit_at_cursor()
     end,
     delete = function()
-        require('redline.comments').delete_at_cursor()
+        comments().delete_at_cursor()
     end,
     reply = function()
-        require('redline.comments').reply_at_cursor()
+        comments().reply_at_cursor()
+    end,
+    resolve = function()
+        comments().resolve_at_cursor()
     end,
     next = function()
-        require('redline.comments').jump(1)
+        comments().jump(1)
     end,
     prev = function()
-        require('redline.comments').jump(-1)
+        comments().jump(-1)
     end,
     list = function()
-        require('redline.comments').pick()
+        comments().pick()
     end,
     export = function(cmd)
         require('redline.export').export(cmd.fargs[2])
@@ -110,14 +172,11 @@ local subcommands = {
         require('redline.gh').submit_review()
     end,
     refresh = function()
-        require('redline.session').refresh()
+        session().refresh()
     end,
-    files = function()
-        local session = need_session()
-        if session and vim.api.nvim_win_is_valid(session.layout.panel_win) then
-            vim.api.nvim_set_current_win(session.layout.panel_win)
-        end
-    end,
+    files = files,
+    back = back,
+    split = split,
     overview = function()
         require('redline.ui.overview').open()
     end,
@@ -125,34 +184,47 @@ local subcommands = {
         require('redline.ui.threads').toggle()
     end,
     mine = function()
-        require('redline.session').set_filter_owned(nil)
+        session().set_filter_owned(nil)
     end,
     close = function()
-        require('redline.session').stop()
+        session().stop()
+    end,
+    sync = function()
+        local s = need()
+        if s and s.pr then
+            require('redline.sync').retry(s)
+        end
+    end,
+    status = function()
+        local s = need()
+        if s and s.pr then
+            require('redline.ui.conflict').open(s)
+        end
+    end,
+    latest = function()
+        local s = need()
+        if s and s.pr then
+            require('redline.latest').open(s)
+        end
     end,
 }
 
----@param cmd table nvim_create_user_command callback argument
 function M.dispatch(cmd)
     local sub = cmd.fargs[1]
-    if sub == nil then
+    if not sub then
         start_local('worktree')
         return
     end
-    local handler = subcommands[sub]
-    if not handler then
-        vim.notify(('redline: unknown subcommand %q (:Review <Tab> lists them)'):format(sub), vim.log.levels.ERROR)
-        return
+    if subcommands[sub] then
+        subcommands[sub](cmd)
+    else
+        vim.notify('redline: unknown subcommand ' .. sub)
     end
-    handler(cmd)
 end
 
----@param arglead string
----@param cmdline string
 function M.complete(arglead, cmdline)
-    -- Only complete the first argument (the subcommand).
-    local before_cursor = cmdline:gsub('%S*$', '')
-    if before_cursor:find('^%s*%S+%s+%S') then
+    local before = cmdline:gsub('%S*$', '')
+    if before:find('^%s*%S+%s+%S') then
         return {}
     end
     local names = vim.tbl_keys(subcommands)
@@ -162,119 +234,116 @@ function M.complete(arglead, cmdline)
     end, names)
 end
 
----Define <Plug> mappings. Called once from plugin/redline.lua.
+local mapping = {
+    { 'Comment', 'comment', 'comment' },
+    { 'Edit', 'edit', 'edit' },
+    { 'Delete', 'delete', 'delete' },
+    { 'Reply', 'reply', 'reply' },
+    { 'Resolve', 'resolve', 'resolve' },
+    { 'NextComment', 'next', 'next_comment' },
+    { 'PrevComment', 'prev', 'prev_comment' },
+    { 'OpenFile', 'back', 'open_file' },
+    { 'Export', 'export', 'export' },
+    { 'Submit', 'submit', 'submit' },
+    { 'Refresh', 'refresh', 'refresh' },
+    { 'ToggleThreads', 'toggle-threads', 'toggle_threads' },
+    { 'FilterOwned', 'mine', 'filter_owned' },
+    { 'Overview', 'overview', 'overview' },
+    { 'Close', 'close', 'close' },
+    { 'Split', 'split', 'split' },
+    { 'Files', 'files', 'files' },
+    { 'Sync', 'sync', 'sync' },
+}
+
 function M.setup_plug()
-    local function plug(mode, name, rhs)
-        vim.keymap.set(mode, '<Plug>(Review' .. name .. ')', rhs, { silent = true })
+    for _, spec in ipairs(mapping) do
+        local plug, sub = spec[1], spec[2]
+        vim.keymap.set('n', '<Plug>(Review' .. plug .. ')', function()
+            if session().current then
+                subcommands[sub]({ fargs = { sub }, range = 0 })
+            end
+        end, { silent = true, desc = '[review] ' .. sub })
     end
-    plug('n', 'Comment', function()
-        require('redline.comments').add()
+    vim.keymap.set('n', '<Plug>(ReviewNextFile)', function()
+        session().next_file()
     end)
-    -- Visual-mode actions leave visual mode via :<C-u> so '< and '> are set.
-    plug('x', 'Comment', ":<C-u>lua require('redline.comments').add_visual()<CR>")
-    plug('x', 'Suggest', ":<C-u>lua require('redline.comments').suggest_visual()<CR>")
-    plug('n', 'Edit', function()
-        require('redline.comments').edit_at_cursor()
+    vim.keymap.set('n', '<Plug>(ReviewPrevFile)', function()
+        session().prev_file()
     end)
-    plug('n', 'Delete', function()
-        require('redline.comments').delete_at_cursor()
-    end)
-    plug('n', 'Reply', function()
-        require('redline.comments').reply_at_cursor()
-    end)
-    plug('n', 'NextComment', function()
-        require('redline.comments').jump(1)
-    end)
-    plug('n', 'PrevComment', function()
-        require('redline.comments').jump(-1)
-    end)
-    plug('n', 'NextFile', function()
-        require('redline.session').next_file()
-    end)
-    plug('n', 'PrevFile', function()
-        require('redline.session').prev_file()
-    end)
-    plug('n', 'OpenFile', open_real_file)
-    plug('n', 'Export', function()
-        require('redline.export').export()
-    end)
-    plug('n', 'Submit', function()
-        require('redline.gh').submit_review()
-    end)
-    plug('n', 'Refresh', function()
-        require('redline.session').refresh()
-    end)
-    plug('n', 'ToggleThreads', function()
-        require('redline.ui.threads').toggle()
-    end)
-    plug('n', 'FilterOwned', function()
-        require('redline.session').set_filter_owned(nil)
-    end)
-    plug('n', 'Overview', function()
-        require('redline.ui.overview').open()
-    end)
-    plug('n', 'Close', function()
-        require('redline.session').stop()
-    end)
+    vim.keymap.set(
+        'x',
+        '<Plug>(ReviewComment)',
+        ':<C-u>lua require("redline.comments").add_visual()<CR>',
+        { silent = true }
+    )
+    vim.keymap.set(
+        'x',
+        '<Plug>(ReviewSuggest)',
+        ':<C-u>lua require("redline.comments").suggest_visual()<CR>',
+        { silent = true }
+    )
+    M.install_defaults()
 end
 
----Maps shared by every review buffer (diff sides and panel).
----@param buf integer
----@param keys redline.KeymapConfig
-local function apply_common(buf, keys)
-    local function map(mode, lhs, plug_name)
-        if lhs and lhs ~= '' then
-            vim.keymap.set(mode, lhs, '<Plug>(Review' .. plug_name .. ')', { buffer = buf, remap = true })
+local installed = {}
+function M.install_defaults()
+    local keys = require('redline.config').get().keymaps
+    for _, m in ipairs(installed) do
+        local actual = vim.fn.maparg(m[2], m[1], false, true)
+        if actual.rhs == m[3] and actual.buffer == 0 then
+            pcall(vim.keymap.del, m[1], m[2])
         end
     end
-    map('n', keys.next_file, 'NextFile')
-    map('n', keys.prev_file, 'PrevFile')
-    map('n', keys.export, 'Export')
-    map('n', keys.submit, 'Submit')
-    map('n', keys.refresh, 'Refresh')
-    map('n', keys.filter_owned, 'FilterOwned')
-    map('n', keys.overview, 'Overview')
-    map('n', keys.close, 'Close')
-    return map
-end
-
----Default keymaps for the two diff buffers.
----@param buf integer
-function M.apply_diff_keymaps(buf)
-    local keys = require('redline.config').get().keymaps
+    installed = {}
     if not keys.enabled then
         return
     end
-    local map = apply_common(buf, keys)
-    map('n', keys.comment, 'Comment')
-    map('x', keys.comment, 'Comment')
-    map('x', keys.suggest, 'Suggest')
-    map('n', keys.edit, 'Edit')
-    map('n', keys.delete, 'Delete')
-    map('n', keys.reply, 'Reply')
-    map('n', keys.next_comment, 'NextComment')
-    map('n', keys.prev_comment, 'PrevComment')
-    map('n', keys.open_file, 'OpenFile')
-end
-
----Default keymaps for the file panel.
----@param buf integer
-function M.apply_panel_keymaps(buf)
-    local keys = require('redline.config').get().keymaps
-    if not keys.enabled then
-        return
-    end
-    apply_common(buf, keys)
-    vim.keymap.set('n', '<CR>', function()
-        local session = require('redline.session').current
-        if not session then
+    local function install(mode, key, name, desc)
+        -- Prefix-only maps on normal source buffers. Legacy single-keystroke
+        -- mappings can still be configured manually via the <Plug> targets.
+        if not key or not key:lower():match('^<leader>') or vim.fn.maparg(key, mode) ~= '' then
             return
         end
-        local index = require('redline.ui.panel').file_at(session, vim.api.nvim_win_get_cursor(0)[1])
-        if index then
-            require('redline.session').goto_file(index)
+        local rhs = '<Plug>(Review' .. name .. ')'
+        vim.keymap.set(mode, key, rhs, { remap = true, silent = true, desc = '[review] ' .. desc })
+        installed[#installed + 1] = { mode, key, rhs }
+    end
+    for _, spec in ipairs(mapping) do
+        install('n', keys[spec[3]], spec[1], spec[2])
+    end
+    install('x', keys.comment, 'Comment', 'comment on selected range')
+    install('x', keys.suggest, 'Suggest', 'suggest a replacement')
+end
+
+function M.apply_panel_keymaps(buf)
+    if not require('redline.config').get().keymaps.enabled then
+        return
+    end
+    local function map(lhs, fn)
+        vim.keymap.set('n', lhs, fn, { buffer = buf, silent = true, nowait = true })
+    end
+    map('<CR>', function()
+        local s = session().current
+        if not s then
+            return
         end
-    end, { buffer = buf })
+        local index = require('redline.ui.panel').file_at(s, vim.api.nvim_win_get_cursor(0)[1])
+        if index then
+            session().goto_file(index)
+        end
+    end)
+    map('q', function()
+        vim.cmd.close()
+    end)
+    map('P', subcommands.overview)
+    map('R', subcommands.refresh)
+    map('m', subcommands.mine)
+    map(']f', function()
+        session().next_file()
+    end)
+    map('[f', function()
+        session().prev_file()
+    end)
 end
 
 return M
