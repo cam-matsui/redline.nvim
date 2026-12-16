@@ -106,6 +106,48 @@ describe('split comparison lifecycle', function()
         end)
     end)
 
+    it('keeps context floats out of the comparison after focusing the sidebar', function()
+        fixture(function(s)
+            local l = s.layout
+            api.nvim_set_current_win(l.panel_win)
+            api.nvim_set_current_win(l.right_win)
+
+            -- Model a sticky context header without depending on a plugin.
+            local buf = api.nvim_create_buf(false, true)
+            vim.bo[buf].bufhidden = 'wipe'
+            api.nvim_buf_set_lines(buf, 0, -1, false, { 'context header' })
+            local float = api.nvim_open_win(buf, false, {
+                relative = 'win',
+                win = l.right_win,
+                row = 0,
+                col = 0,
+                width = 14,
+                height = 1,
+                focusable = false,
+                style = 'minimal',
+                noautocmd = true,
+            })
+            assert_pair(s)
+            eq(false, vim.wo[float].diff)
+            api.nvim_win_close(float, true)
+        end)
+    end)
+
+    it('keeps the next file inline after moving focus between comparison panes', function()
+        fixture(function(s)
+            local l = s.layout
+            api.nvim_set_current_win(l.left_win)
+            api.nvim_set_current_win(l.right_win)
+            assert_pair(s)
+            require('redline.render.split').toggle(s)
+            sessions.goto_file(2)
+            eq('f02.lua', s.shown.entry.path)
+            eq(false, vim.wo[l.right_win].diff)
+            eq(false, api.nvim_get_option_value('diff', { win = l.right_win, scope = 'global' }))
+            eq(1, api.nvim_win_text_height(l.right_win, {}).fill, 'missing inline deletion')
+        end)
+    end)
+
     it('does not carry diff mode into a normal extra split', function()
         fixture(function(s)
             vim.cmd.split(s.root .. '/helper.lua')

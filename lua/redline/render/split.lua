@@ -386,7 +386,8 @@ function M.open(s)
             return
         end
         set_diff(w, function()
-            vim.wo.diff = true
+            -- Without [0], new buffers and floats also inherit diff mode.
+            vim.wo[w][0].diff = true
         end)
         for win, v in pairs(state.views) do
             if valid(win) and vim.w[win].redline_diff and api.nvim_win_get_buf(win) == v.buf then
@@ -614,7 +615,7 @@ function M.open(s)
                 end
                 detached[w] = state
                 set_diff(w, function()
-                    vim.wo.diff = false
+                    vim.wo[w][0].diff = false
                 end)
             end
         elseif name == 'BufEnter' then
