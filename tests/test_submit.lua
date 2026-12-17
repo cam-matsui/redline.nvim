@@ -6,6 +6,7 @@ local git = require('redline.git')
 
 local submit = require('redline.submit')
 local journal = require('redline.journal')
+local sessions = require('redline.session')
 
 local function press(keys)
     api.nvim_feedkeys(vim.keycode(keys), 'xt', false)
@@ -18,6 +19,34 @@ end
 local function publish()
     assert(vim.fn.search('^  \\[ Publish review', 'cw') > 0, content())
     press('<CR>')
+end
+
+local function reopen(s)
+    local new = { pr = s.pr, root = s.root, source = s.source, comments = {}, files = {}, layout = {} }
+    sync.attach(new)
+    return new
+end
+
+local function open_workspace(s, mode)
+    local opts = require('redline.config')
+    local previous = opts.get()
+    opts.setup({ view = mode })
+    s.source = {
+        title = 'Mock PR review',
+        head_oid = s.pr.head_oid,
+        get_content = function(_, cb)
+            cb({ 'old' }, { 'new' }, { 'new' })
+        end,
+    }
+    s.panes, s.head_snapshots = {}, {}
+    s.files = { { path = 'a.txt', status = 'M', additions = 1, deletions = 1 } }
+    vim.fn.writefile({ 'new' }, s.root .. '/a.txt')
+    local renderer = require('redline.render.split')
+    renderer.open(s)
+    opts.setup(previous)
+    sessions.tabs[s.layout.tabpage] = s
+    sessions.goto_file(1, nil, s)
+    return s.layout.tabpage
 end
 
 local function fixture(fn)
@@ -80,6 +109,9 @@ local function fixture(fn)
             else
                 eq('submit', name)
                 eq(remote.review.id, args.pullRequestReviewId)
+                if f.reject then
+                    return cb(nil, 'GitHub refused the review', false)
+                end
                 result = {
                     id = remote.review.id,
                     state = sync.verdict_states[args.event],
@@ -126,6 +158,7 @@ local function fixture(fn)
         f.notices[#f.notices + 1] = msg
     end
     local prior = api.nvim_get_current_win()
+    local tabs = api.nvim_list_tabpages()
     local ok, err = xpcall(function()
         fn(s, remote, f)
     end, debug.traceback)
@@ -136,8 +169,25 @@ local function fixture(fn)
         original.pending, original.mutate, original.review, original.retry, original.resolve
     input.open, vim.ui.select, vim.fn.confirm, vim.notify =
         original.open, original.select, original.confirm, original.notify
+    for _, tab in ipairs(api.nvim_list_tabpages()) do
+        if not vim.list_contains(tabs, tab) then
+            if sessions.tabs[tab] then
+                sessions.stop(sessions.tabs[tab])
+            end
+            if api.nvim_tabpage_is_valid(tab) then
+                api.nvim_set_current_tabpage(tab)
+                vim.cmd.tabclose({ bang = true })
+            end
+        end
+    end
+    api.nvim_set_current_win(prior)
     sync.writers[w.path] = nil
     vim.fn.delete(w.path)
+    for _, buf in ipairs(api.nvim_list_bufs()) do
+        if require('redline.native').relative(root, api.nvim_buf_get_name(buf)) then
+            api.nvim_buf_delete(buf, { force = true })
+        end
+    end
     vim.fn.delete(root, 'rf')
     eq(prior, api.nvim_get_current_win())
     assert(ok, err)
@@ -170,6 +220,7 @@ local function scenario(change, action)
             eq('submit', f.sent[1][1])
             eq({ pullRequestReviewId = 'pending-1', event = 'COMMENT', body = 'Summary' }, f.sent[1][2])
             eq(false, api.nvim_win_is_valid(win))
+            eq(true, s.closed)
             eq('pending-1', journal.read(s.writer.path).last_submission.id)
         else
             eq({}, f.sent)
@@ -179,6 +230,99 @@ local function scenario(change, action)
 end
 
 describe('review submission', function()
+    it('closes a real comparison tab for each confirmed verdict without wiping its file', function()
+        for _, case in ipairs({
+            { '', 'COMMENT', 'Submitted review comment' },
+            { 'j<CR>', 'APPROVE', 'Approved' },
+            { 'jj<CR>iNeeds work<Esc>', 'REQUEST_CHANGES', 'Requested changes' },
+        }) do
+            fixture(function(s, remote, f)
+                local origin = api.nvim_get_current_win()
+                local tab = open_workspace(s, 'split')
+                local buf = s.active.buf
+                local original, panel = s.layout.left_win, s.layout.panel_win
+                assert(api.nvim_win_is_valid(original) and api.nvim_win_is_valid(panel))
+                remote.author.login = 'author'
+                submit.start(s)
+                press(case[1])
+                publish()
+                eq(case[2], f.sent[1][2].event)
+                eq('pending-1', journal.read(s.writer.path).last_submission.id)
+                eq(false, api.nvim_tabpage_is_valid(tab))
+                eq(false, api.nvim_win_is_valid(original))
+                eq(false, api.nvim_win_is_valid(panel))
+                eq(origin, api.nvim_get_current_win())
+                eq({ 'new' }, api.nvim_buf_get_lines(buf, 0, -1, false))
+                eq({ 'new' }, vim.fn.readfile(s.root .. '/a.txt'))
+                assert(f.notices[#f.notices]:find(case[3], 1, true) and f.notices[#f.notices]:find('PR #9', 1, true))
+            end)
+        end
+    end)
+
+    it('keeps the workspace open when cancelling, rejected, or uncertain', function()
+        fixture(function(s, _, f)
+            local tab = open_workspace(s, 'inline')
+            submit.start(s)
+            press('q')
+            eq({}, f.sent)
+            eq(tab, api.nvim_get_current_tabpage())
+            f.reject = true
+            submit.start(s)
+            publish()
+            eq(tab, api.nvim_get_current_tabpage())
+            eq(nil, journal.read(s.writer.path).last_submission)
+            f.reject, f.unknown = nil, 'submit'
+            submit.start(s)
+            publish()
+            eq(tab, api.nvim_get_current_tabpage())
+            eq(s, sessions.current)
+            eq('submit', journal.read(s.writer.path).in_flight.action)
+        end)
+    end)
+
+    it('closes only the originating tab when success arrives in another review', function()
+        fixture(function(s, _, f)
+            local peer = reopen(s)
+            local peer_tab = open_workspace(peer, 'inline')
+            local origin = open_workspace(s, 'split')
+            local reloads = 0
+            peer.source.threads = function(cb)
+                reloads = reloads + 1
+                cb({})
+            end
+            f.delay = 'submit'
+            submit.start(s)
+            publish()
+            assert(api.nvim_tabpage_is_valid(origin))
+            api.nvim_set_current_tabpage(peer_tab)
+            local win = api.nvim_get_current_win()
+            f.deliver()
+            eq(false, api.nvim_tabpage_is_valid(origin))
+            eq(peer, sessions.current)
+            eq(win, api.nvim_get_current_win())
+            eq(1, reloads)
+        end)
+    end)
+
+    it('keeps late unsaved changes open after recording successful publication', function()
+        fixture(function(s, _, f)
+            local tab = open_workspace(s, 'inline')
+            f.delay = 'submit'
+            submit.start(s)
+            publish()
+            local buf = s.active.buf
+            api.nvim_buf_set_lines(buf, 0, -1, false, { 'unsaved after sending' })
+            f.deliver()
+            eq(tab, api.nvim_get_current_tabpage())
+            eq(s, sessions.current)
+            eq({ 'unsaved after sending' }, api.nvim_buf_get_lines(buf, 0, -1, false))
+            eq(true, vim.bo[buf].modified)
+            eq('pending-1', journal.read(s.writer.path).last_submission.id)
+            assert(f.notices[#f.notices]:find('unsaved changes', 1, true))
+            vim.bo[buf].modified = false
+        end)
+    end)
+
     it('blocks publication before syncing when a restored conflict is paused', function()
         local notify, message = vim.notify, nil
         vim.notify = function(text)
@@ -401,7 +545,7 @@ describe('review submission', function()
             eq('APPROVE', f.sent[2][2].event)
             eq(2, #f.sent)
             sync.writers[s.writer.path] = nil
-            sync.attach(s)
+            s = reopen(s)
             remote.last_submitted = nil -- GitHub history has not caught up yet.
             submit.start(s)
             assert(content():find('Your last review on this revision: Approved', 1, true))
@@ -436,6 +580,7 @@ describe('review submission', function()
             press('i again<Esc>')
             publish()
             eq('Thanks again', f.sent[1][2].body)
+            s = reopen(s)
             remote.review = { id = 'different', state = 'PENDING', commit = { oid = 'head' }, body = 'Thanks again' }
             remote.comments = { id2 = { id = 'id2', body = 'New feedback' } }
             submit.start(s)
@@ -456,6 +601,7 @@ describe('review submission', function()
             publish()
             local sent = remote.last_submitted
             eq('APPROVED', sent.state)
+            s = reopen(s)
             remote.last_submitted = old
             submit.start(s)
             press('j<CR>')

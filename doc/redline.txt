@@ -143,8 +143,10 @@ comments (including browser drafts) and local-only exclusions. Form controls:
   e               Edit a pending comment; CTRL-S saves only that draft
   q               Cancel a comment edit or close the form
 
-Only Enter on the Publish review row publishes feedback. Repeating the command
-reuses the open form. The same verdict and summary on the same commit are
+Only Enter on the Publish review row publishes feedback. After GitHub confirms
+publication, Redline closes the review tab and reports the verdict. The tab
+stays open if publication fails, is unconfirmed, or there are unsaved edits.
+Repeating the command reuses the open form. The same verdict and summary on the same commit are
 blocked without new pending comments. If a response is lost, :Review sync
 checks the exact GitHub review ID rather than submitting another review.
 
