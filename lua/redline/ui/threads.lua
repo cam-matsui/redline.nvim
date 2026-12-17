@@ -1,17 +1,11 @@
----Inline comment display: a sign-column marker on commented lines plus each
----comment thread rendered as one connected, bordered card in virt_lines
----beneath its anchor. Comments on the same location (an original comment and
----its replies) are grouped into a single thread, ordered oldest-first to
----mirror GitHub — the newest reply sits at the bottom. Redrawn from session
----state on every session.redraw().
+---Inline discussions show either an end-of-line summary or a bordered card
+---with replies ordered oldest-first. Expansion belongs to the review, not
+---to a particular window or a copy of a comment from GitHub.
 
 local config = require('redline.config')
 local util = require('redline.ui.util')
 
 local M = {}
-
----When true only the sign markers are shown (:Review toggle-threads).
-M.collapsed = false
 
 vim.api.nvim_set_hl(0, 'RedlineSign', { link = 'DiagnosticSignInfo', default = true })
 vim.api.nvim_set_hl(0, 'RedlineSignDraft', { link = 'DiagnosticSignHint', default = true })
@@ -25,21 +19,6 @@ vim.api.nvim_set_hl(0, 'RedlineCardReply', { link = 'Function', default = true }
 vim.api.nvim_set_hl(0, 'RedlineCardMeta', { link = 'Comment', default = true })
 vim.api.nvim_set_hl(0, 'RedlineCardSuggest', { link = 'DiffAdd', default = true })
 vim.api.nvim_set_hl(0, 'RedlineCardOutdated', { link = 'DiagnosticVirtualTextWarn', default = true })
-
-function M.toggle()
-    local s = require('redline.session').current
-    if not s then
-        return
-    end
-    local c = require('redline.comments').at_cursor()
-    if not c then
-        return
-    end
-    s.expanded = s.expanded or {}
-    local key = M._thread_key(c)
-    s.expanded[key] = not s.expanded[key]
-    require('redline.session').redraw(s)
-end
 
 local MIN_W, MAX_W = 34, 74
 
@@ -100,7 +79,7 @@ local function thread_key(c)
     elseif c.pending_thread or c.reply_to then
         return 'r' .. tostring(c.pending_thread or c.reply_to)
     end
-    return 'd' .. (c.local_thread or c.id)
+    return 'd' .. (c.local_thread or c.sync_key or c.id)
 end
 
 ---Chronological order within a thread: existing (remote) comments first, in
@@ -124,6 +103,88 @@ local function thread_order(a, b)
         return tostring(a.id) < tostring(b.id)
     end
     return a.id < b.id
+end
+
+local function expanded(s, key, root)
+    -- A manual collapse (false) is distinct from following the default (nil).
+    local overrides = s.expanded
+    if overrides and overrides[key] ~= nil then
+        return overrides[key]
+    end
+    -- A draft can acquire a GitHub thread ID between two redraws. Keep its
+    -- earlier choice until a toggle on the server thread supersedes it.
+    if overrides and root.pending_thread and root.sync_key and not root.reply_to then
+        local draft = overrides['d' .. root.sync_key]
+        if draft ~= nil then
+            return draft
+        end
+    end
+    local mode = config.get().threads.expanded
+    return mode == 'all' or (mode == 'unresolved' and not root.is_resolved)
+end
+
+-- Only anchored discussions have an inline presentation. Ignore file-level
+-- and outdated discussions even when deciding whether everything is open.
+local function group_threads(s, path, side)
+    local threads, order = {}, {}
+    for _, c in ipairs(s.comments) do
+        if
+            c.line
+            and c.subject_type ~= 'FILE'
+            and not c.is_outdated
+            and c.state ~= 'outdated'
+            and (not path or c.path == path and c.side == side)
+        then
+            local key = thread_key(c)
+            if not threads[key] then
+                threads[key] = {}
+                order[#order + 1] = key
+            end
+            table.insert(threads[key], c)
+        end
+    end
+    for _, list in pairs(threads) do
+        table.sort(list, thread_order)
+    end
+    return threads, order
+end
+
+function M.toggle()
+    local sessions = require('redline.session')
+    local s = sessions.current
+    local c = s and require('redline.comments').at_cursor()
+    if not c then
+        return
+    end
+    local key = thread_key(c)
+    local threads = group_threads(s, c.path, c.side)
+    if not threads[key] then
+        return
+    end
+    s.expanded = s.expanded or {}
+    s.expanded[key] = not expanded(s, key, threads[key][1])
+    sessions.redraw(s)
+end
+
+function M.toggle_all()
+    local sessions = require('redline.session')
+    local s = sessions.current
+    if not s then
+        return
+    end
+    local threads = group_threads(s)
+    local expand = false
+    for key, list in pairs(threads) do
+        if not expanded(s, key, list[1]) then
+            expand = true
+            break
+        end
+    end
+    s.expanded = s.expanded or {}
+    for key in pairs(threads) do
+        s.expanded[key] = expand
+    end
+    sessions.redraw(s)
 end
 
 ---Trim a header chunk list (author + badges + meta) to fit inside `avail`
@@ -159,6 +220,13 @@ local function comment_header(c, is_root)
         table.insert(header, { '@' .. c.remote.author, 'RedlineCardAuthor' })
     else
         table.insert(header, { 'you', 'RedlineCardAuthor' })
+    end
+    if is_root and c.is_resolved then
+        table.insert(header, { ' · resolved', 'RedlineCardBadge' })
+    end
+    if c.state == 'pending' then
+        table.insert(header, { ' · pending on GitHub', 'RedlineCardBadge' })
+    elseif not c.remote then
         table.insert(header, { ' (draft)', 'RedlineCardBadge' })
     end
     if c.kind == 'suggestion' then
@@ -235,22 +303,15 @@ function M.marks(session, side, buf, win, shown)
     if not shown then
         return {}
     end
-    local threads, order = {}, {}
-    for _, c in ipairs(session.comments) do
-        if c.path == shown.entry.path and c.side == side then
-            local key = thread_key(c)
-            if not threads[key] then
-                threads[key] = {}
-                order[#order + 1] = key
-            end
-            table.insert(threads[key], c)
-        end
+    local threads, order = group_threads(session, shown.entry.path, side)
+    if #order == 0 then
+        return {}
     end
     local marks = {}
-    local width = math.min(MAX_W, vim.api.nvim_win_get_width(win) - 2)
+    local info = vim.fn.getwininfo(win)[1]
+    local width = math.min(MAX_W, vim.api.nvim_win_get_width(win) - (info and info.textoff or 0) - 2)
     for _, key in ipairs(order) do
         local list = threads[key]
-        table.sort(list, thread_order)
         local root = list[1]
         local _, line = require('redline.session').display(session, root, shown, buf)
         if line and line >= 1 and line <= vim.api.nvim_buf_line_count(buf) then
@@ -260,16 +321,17 @@ function M.marks(session, side, buf, win, shown)
                 or 'draft'
             local summary = config.get().signs.comment .. ' ' .. label .. ' · ' .. (root.body:match('[^\n]+') or '')
             if #list > 1 then
-                summary = summary .. (' · %d replies'):format(#list - 1)
+                summary = summary .. (#list == 2 and ' · 1 reply' or (' · %d replies'):format(#list - 1))
             end
+            summary = util.truncate(summary, math.max(1, width))
             local hl_name = root.remote and 'RedlineSign' or 'RedlineSignDraft'
             local mark = { row = line - 1 }
-            if session.expanded and session.expanded[key] and width >= MIN_W then
+            if width >= MIN_W and expanded(session, key, root) then
                 mark.virtual = { virt_lines = thread_card(list, width) }
                 mark.fallback = { summary, hl_name }
             else
                 mark.overlay = {
-                    virt_text = { { '  ' .. util.truncate(summary, math.max(5, width)), hl_name } },
+                    virt_text = { { '  ' .. summary, hl_name } },
                     virt_text_pos = 'eol',
                 }
             end

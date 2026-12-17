@@ -225,6 +225,9 @@ local subcommands = {
     ['toggle-threads'] = function()
         require('redline.ui.threads').toggle()
     end,
+    ['toggle-all-threads'] = function()
+        require('redline.ui.threads').toggle_all()
+    end,
     mine = function()
         session().set_filter_owned(nil)
     end,
@@ -289,6 +292,7 @@ local mapping = {
     { 'Submit', 'submit', 'submit' },
     { 'Refresh', 'refresh', 'refresh' },
     { 'ToggleThreads', 'toggle-threads', 'toggle_threads' },
+    { 'ToggleAllThreads', 'toggle-all-threads', 'toggle_all_threads' },
     { 'FilterOwned', 'mine', 'filter_owned' },
     { 'Overview', 'overview', 'overview' },
     { 'Close', 'close', 'close' },

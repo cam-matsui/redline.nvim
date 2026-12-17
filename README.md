@@ -7,17 +7,22 @@ Code review as a thin layer on your Neovim buffers. Open the codebase at the rev
 - Review uncommitted changes, one commit, a contiguous range, or a GitHub PR.
 - In PR reviews, an ordinary save syncs eligible edits as **pending GitHub suggestions**. Only explicit submission publishes a pending review. Editing or deleting an existing GitHub comment and resolving a thread are direct GitHub actions.
 
-**v2 is in draft.** See the [acceptance report](doc/v2-acceptance.md) for tested workflows, limitations, and the live checks still needed before release.
+See the [acceptance report](doc/v2-acceptance.md) for tested workflows, limitations, and remaining live checks.
 
 ## Install
 
 Requires Neovim 0.11+, Git, and an authenticated [`gh`](https://cli.github.com/) for PRs. No mandatory Neovim plugin dependencies.
 
 ```lua
-return { 'cam-matsui/redline.nvim', branch = 'v2/native-review', opts = {} }
+return {
+  'cam-matsui/redline.nvim',
+  opts = {
+    threads = { expanded = 'unresolved' }, -- default; also 'all' or 'none'
+  },
+}
 ```
 
-The branch above is the tip of the draft stack. If you already have the development checkout, you can instead point Lazy at it:
+With lazy.nvim, `opts = {}` uses the defaults. Without Lazy, pass the same options to `require('redline').setup()`. If you have a development checkout, you can instead point Lazy at it:
 
 ```lua
 return {
@@ -62,7 +67,8 @@ The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in sou
 | `<leader>rw` | Open the current PR in your browser (`:Review browse`) |
 | `<leader>r?` | Show active review shortcuts (`:Review help`) |
 | `<leader>r]` / `<leader>r[` | Next / previous comment |
-| `<leader>rt` | Expand / collapse a thread |
+| `<leader>rt` | Expand / collapse the thread under the cursor |
+| `<leader>rT` | Expand / collapse all inline threads in this review |
 | `<leader>rc` | Comment on a line or visual selection |
 | `<leader>rg` | Compose an explicit suggestion for the visual range |
 | `<leader>rr` | Reply to a thread |
@@ -81,6 +87,20 @@ Side-by-side mode uses one native Original/Updated pair per tab. Toggling it in 
 The changed-files sidebar shows just the active shortcut for opening the full shortcuts pane (by default, `<leader>r?`).
 
 The comment composer opens below the selected code when there is room, or moves above or shrinks to keep the code and expanded discussion visible where space permits. This applies to new comments, suggestions, replies, and edits. Confirm with `Ctrl-s` or normal-mode `Enter`. One `Esc` leaves insert mode; `q`, two `Esc` presses in normal mode, or closing the composer cancels.
+
+## Thread display
+
+Set `threads.expanded` in your plugin options to choose how GitHub discussions, pending suggestions, and local comments first appear:
+
+| Value | Unresolved threads | Resolved threads |
+|---|---|---|
+| `'unresolved'` (default) | Expanded | Summary |
+| `'all'` | Expanded | Expanded |
+| `'none'` | Summary | Summary |
+
+`<leader>rt` (`:Review toggle-threads`) toggles the discussion under the cursor. `<leader>rT` (`:Review toggle-all-threads`) expands all inline discussions across files if any are collapsed, or collapses them all otherwise. Remap these with `keymaps.toggle_threads` and `keymaps.toggle_all_threads`.
+
+Manual choices are shared across panes and survive refreshes and file switches until you close the review. In `'unresolved'` mode, resolving a thread collapses it and reopening it expands it unless you set its display manually. Narrow panes show a summary without changing your choice. File-level and outdated discussions remain available through `:Review list`.
 
 ## GitHub drafts and updates
 
