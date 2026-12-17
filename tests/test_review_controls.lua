@@ -76,6 +76,117 @@ describe('review shortcuts', function()
         end)
     end)
 
+    it('wraps counts in both directions without changing files or adding extra jumps', function()
+        fixture(function(s)
+            api.nvim_win_set_cursor(0, { 10, 0 })
+            press('[c')
+            eq(15500, api.nvim_win_get_cursor(0)[1])
+            press('<C-o>')
+            eq(10, api.nvim_win_get_cursor(0)[1])
+            press('2[c')
+            eq(12000, api.nvim_win_get_cursor(0)[1])
+            press('4]c')
+            eq(15500, api.nvim_win_get_cursor(0)[1])
+            vim.cmd('Review next-change')
+            eq(10, api.nvim_win_get_cursor(0)[1])
+            vim.cmd('Review prev-change')
+            eq(15500, api.nvim_win_get_cursor(0)[1])
+            eq('a.txt', s.shown.entry.path)
+        end)
+    end)
+
+    it('cycles over native changes in Original and Updated, including deletion-only filler', function()
+        fixture(function(s)
+            require('redline.render.split').toggle(s)
+            for _, win in ipairs({ s.layout.right_win, s.layout.left_win }) do
+                api.nvim_set_current_win(win)
+                assert(vim.wo[win].diff)
+                api.nvim_win_set_cursor(win, { 10, 0 })
+                press('[c')
+                eq(15500, api.nvim_win_get_cursor(win)[1])
+                press(']c')
+                eq(10, api.nvim_win_get_cursor(win)[1])
+                press('10001[c') -- two steps modulo three, without replaying each lap.
+                eq(12000, api.nvim_win_get_cursor(win)[1])
+                press('3]c')
+                eq(12000, api.nvim_win_get_cursor(win)[1])
+                press('2]c')
+                eq(10, api.nvim_win_get_cursor(win)[1])
+            end
+        end)
+    end)
+
+    it('includes first-line and EOF changes in both native panes', function()
+        fixture(function(s)
+            local buf = s.active.buf
+            local base = s.shown.base
+            local live = vim.list_slice(base, 1, #base - 1)
+            live[1] = 'new opening line'
+            api.nvim_buf_set_lines(buf, 0, -1, false, live)
+            require('redline.render.split').toggle(s)
+            for _, win in ipairs({ s.layout.right_win, s.layout.left_win }) do
+                api.nvim_set_current_win(win)
+                local last = api.nvim_buf_line_count(0)
+                api.nvim_win_set_cursor(win, { 1, 0 })
+                press('[c')
+                eq(last, api.nvim_win_get_cursor(win)[1])
+                press(']c')
+                eq(1, api.nvim_win_get_cursor(win)[1])
+                press('5]c')
+                eq(last, api.nvim_win_get_cursor(win)[1])
+            end
+        end)
+    end)
+
+    it('handles one change or no changes without moving to another file', function()
+        fixture(function(s)
+            local win, buf = s.layout.right_win, s.layout.right_buf
+            local lines = vim.deepcopy(s.shown.base)
+            lines[50] = 'only edit'
+            api.nvim_buf_set_lines(buf, 0, -1, false, lines)
+            for _, mode in ipairs({ 'inline', 'split' }) do
+                if mode == 'split' then
+                    require('redline.render.split').toggle(s)
+                end
+                api.nvim_win_set_cursor(win, { 1, 0 })
+                press('10[c')
+                eq(50, api.nvim_win_get_cursor(win)[1])
+                press(']c')
+                eq(50, api.nvim_win_get_cursor(win)[1])
+                eq('a.txt', s.shown.entry.path)
+            end
+            api.nvim_buf_set_lines(buf, 0, -1, false, s.shown.base)
+            vim.cmd.diffupdate()
+            press(']c[c')
+            eq(50, api.nvim_win_get_cursor(win)[1])
+            require('redline.render.split').toggle(s)
+            press(']c[c')
+            eq(50, api.nvim_win_get_cursor(win)[1])
+        end)
+    end)
+
+    it('leaves native diff motions unwrapped outside reviews', function()
+        fixture(function(s)
+            local tab, buf = s.layout.tabpage, s.layout.right_buf
+            vim.cmd.tabnew()
+            api.nvim_win_set_buf(0, buf)
+            local outside = api.nvim_get_current_win()
+            local base = api.nvim_create_buf(false, true)
+            vim.bo[base].bufhidden = 'wipe'
+            api.nvim_buf_set_lines(base, 0, -1, false, s.shown.base)
+            local left = api.nvim_open_win(base, false, { split = 'left', win = outside })
+            api.nvim_win_call(left, vim.cmd.diffthis)
+            vim.cmd.diffthis()
+            api.nvim_win_set_cursor(outside, { 10, 0 })
+            press('[c')
+            eq(10, api.nvim_win_get_cursor(outside)[1])
+            press(']c')
+            eq(12000, api.nvim_win_get_cursor(outside)[1])
+            vim.cmd.tabclose()
+            eq(tab, api.nvim_get_current_tabpage())
+        end)
+    end)
+
     it('uses the filtered files from both panes without losing the prior view or unsaved buffer', function()
         fixture(function(s)
             local a = s.layout.right_buf
@@ -99,14 +210,18 @@ describe('review shortcuts', function()
     end)
 
     it('does not replace a user mapping or move review files from a shared buffer in another tab', function()
-        local ran = false
+        local ran, change = false, false
         vim.keymap.set('n', ']f', function()
             ran = true
         end)
+        vim.keymap.set('n', '[c', function()
+            change = true
+        end)
         local ok, err = xpcall(function()
             fixture(function(s)
-                press(']f')
+                press(']f[c')
                 eq(true, ran)
+                eq(true, change)
                 eq('a.txt', s.shown.entry.path)
                 local tab = api.nvim_get_current_tabpage()
                 vim.cmd.tabnew()
@@ -120,6 +235,7 @@ describe('review shortcuts', function()
             end)
         end, debug.traceback)
         vim.keymap.del('n', ']f')
+        vim.keymap.del('n', '[c')
         assert(ok, err)
     end)
 

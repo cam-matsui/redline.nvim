@@ -49,7 +49,7 @@ MAPPINGS                                                    *redline-mappings*
 <leader>ro      Open overview
 <leader>rf      Files panel
 <leader>rb      Back to selected file
-]c / [c         Next / previous changed section (supports counts)
+]c / [c         Next / previous changed section in this file (wraps, supports counts)
 ]f / [f         Next / previous matching file
 <leader>rn/rp   Alternate file navigation
 <leader>rw      Open the PR in your browser
@@ -78,8 +78,10 @@ The cache is in memory for this session only and is not used for submission.
 Use R to retry a failed refresh without clearing the previous content.
 
 The bracket shortcuts are scoped to review panes and skip existing mappings.
-Set keymaps.brackets to false to disable them. Native ]c / [c still work in
-split view. Existing <Plug>(Review*) targets remain available.
+]c and [c wrap in both inline and split views, just as ]f and [f wrap through
+the matching files. Set keymaps.brackets to false to disable these mappings;
+Neovim's native, non-wrapping ]c and [c still work in split view. Existing
+<Plug>(Review*) targets remain available.
 
 REVIEW PANES                                               *redline-panes*
 
