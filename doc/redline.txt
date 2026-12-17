@@ -33,6 +33,7 @@ COMMANDS                                                    *redline-commands*
 :Review list                 List discussions, including outdated comments
 :Review next / prev          Navigate discussions
 :Review toggle-threads       Expand or collapse the thread under the cursor
+:Review toggle-all-threads   Expand or collapse all inline threads in this review
 :Review mine                 Filter changed files by CODEOWNERS
 :Review refresh              Reload review information
 :Review latest               Open the current PR head alongside this review
@@ -56,6 +57,7 @@ MAPPINGS                                                    *redline-mappings*
 <leader>r?      Show review shortcuts
 <leader>r]/r[   Next / previous comment
 <leader>rt      Expand / collapse the thread under the cursor
+<leader>rT      Expand / collapse all inline threads in this review
 <leader>rc      Comment (normal or visual)
 <leader>rg      Suggest (visual)
 <leader>re      Edit comment
@@ -96,6 +98,21 @@ a file from Changed files opens it in the last focused review pane.
 another pane returns the previous pair to inline and compares the new file.
 Other inline panes keep their files. Redline will not join an unrelated
 native diff; it uses inline rendering instead.
+
+THREAD DISPLAY                                            *redline-threads*
+
+Set `threads.expanded` in |redline-config| or your lazy.nvim opts:
+  'unresolved'  Expand unresolved discussions, including drafts (default).
+  'all'         Expand resolved and unresolved discussions.
+  'none'        Show a one-line summary for each discussion.
+
+These modes apply to local and GitHub discussions, including suggestions.
+In 'unresolved' mode, resolving a thread collapses it and reopening it expands
+it unless you have manually toggled its display. <leader>rt toggles one
+thread. <leader>rT expands all inline threads across files if any are
+collapsed, or collapses all otherwise. Both choices last for the current
+review across refreshes, files, and panes. Narrow panes show summaries without
+changing the setting. Use :Review list for outdated or file-level comments.
 
 COMMENT COMPOSER                                        *redline-composer*
 
@@ -197,7 +214,11 @@ CONFIGURATION                                            *redline-config*
     view = 'inline',
     panel = { position = 'right', width = 38 },
     diff = { style = 'subtle', word_highlight = true },
-    keymaps = { enabled = true, brackets = true },
+    threads = { expanded = 'unresolved' },
+    keymaps = {
+      enabled = true, brackets = true,
+      toggle_threads = '<leader>rt', toggle_all_threads = '<leader>rT',
+    },
     auto_refresh = false,
     gh = { cmd = 'gh' },
     export = { destination = 'buffer', preamble = true },

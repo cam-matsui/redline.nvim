@@ -290,6 +290,102 @@ describe('independent review panes', function()
         end, true)
     end)
 
+    it('shares individual thread choices across panes, file switches and GitHub refreshes', function()
+        fixture(function(s, a)
+            local root = {
+                id = 'comment',
+                path = 'a.txt',
+                side = 'RIGHT',
+                line = 10,
+                body = 'review',
+                remote = { thread_id = 'thread', node_id = 'comment', author = 'alice' },
+            }
+            s.source.threads = function(cb)
+                cb({ vim.deepcopy(root) })
+            end
+            sessions.reload_threads(s)
+            eq(4, fill(a.win)) -- one virtual deletion plus three card rows
+            vim.cmd.split()
+            local b = current_pane(s)
+            wait(function()
+                return fill(b.win) == 4
+            end, 'missing default card in peer')
+            api.nvim_win_set_cursor(b.win, { 10, 0 })
+            press('<leader>rt')
+            eq(1, fill(a.win))
+            eq(1, fill(b.win))
+            sessions.goto_file(2)
+            root.body = 'updated body'
+            sessions.reload_threads(s)
+            sessions.goto_file(1)
+            eq(1, fill(b.win))
+            renderer.toggle(s)
+            renderer.toggle(s)
+            eq(1, fill(b.win))
+            api.nvim_win_set_cursor(b.win, { 10, 0 })
+            vim.cmd('Review toggle-threads')
+            eq(4, fill(a.win))
+            eq(4, fill(b.win))
+            root.is_resolved = true
+            sessions.reload_threads(s)
+            eq(4, fill(a.win), 'explicit expansion lost on resolution')
+        end)
+    end)
+
+    it('follows resolution until a manual choice and toggles all files from the sidebar', function()
+        fixture(function(s, a)
+            local root = { id = 1, path = 'a.txt', local_thread = 1, side = 'RIGHT', line = 10, body = 'first' }
+            local other = {
+                id = 2,
+                path = 'b.txt',
+                local_thread = 2,
+                side = 'RIGHT',
+                line = 10,
+                body = 'second',
+                is_resolved = true,
+            }
+            s.comments = { root, other }
+            sessions.redraw(s)
+            eq(4, fill(a.win))
+            local comments = require('redline.comments')
+            comments.resolve_at_cursor(root)
+            eq(1, fill(a.win))
+            comments.resolve_at_cursor(root)
+            eq(4, fill(a.win))
+            api.nvim_set_current_win(s.layout.panel_win)
+            press('<leader>rT') -- mixed state: expand everything
+            sessions.goto_file(2)
+            eq(4, fill(a.win))
+            vim.cmd('Review toggle-all-threads')
+            eq(1, fill(a.win))
+            comments.resolve_at_cursor(other)
+            eq(1, fill(a.win), 'manual collapse lost on reopen')
+            sessions.goto_file(1)
+            eq(1, fill(a.win))
+            press('<leader>rT')
+            eq(4, fill(a.win))
+        end)
+    end)
+
+    it('falls back to a summary in a narrow pane without collapsing a wider peer', function()
+        fixture(function(s, a)
+            s.comments = { { id = 1, path = 'a.txt', side = 'RIGHT', line = 10, body = 'short note' } }
+            sessions.redraw(s)
+            vim.cmd.vsplit()
+            local b = current_pane(s)
+            api.nvim_win_set_width(b.win, 12)
+            sessions.redraw(s)
+            eq(4, fill(a.win))
+            eq(1, fill(b.win))
+            local summary = require('redline.ui.threads').marks(s, 'RIGHT', b.buf, b.win, b.shown)[1].overlay
+            eq('eol', summary.virt_text_pos)
+            assert(vim.fn.strdisplaywidth(summary.virt_text[1][1]) <= 12)
+            api.nvim_win_set_width(b.win, 40)
+            sessions.redraw(s)
+            eq(4, fill(b.win))
+        end)
+    end)
+
     it('keeps a peer and its edits intact on excursions, resize, refresh and close', function()
         fixture(function(s, a)
             renderer.toggle(s)

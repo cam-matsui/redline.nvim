@@ -12,6 +12,8 @@ local M = {}
 ---@field edit string
 ---@field delete string
 ---@field reply string
+---@field toggle_threads string toggle the discussion under the cursor
+---@field toggle_all_threads string toggle discussions throughout the review
 ---@field next_comment string
 ---@field prev_comment string
 ---@field next_file string
@@ -27,6 +29,7 @@ local M = {}
 ---@class redline.Config
 ---@field view 'inline'|'split' initial review view
 ---@field diff { style: 'subtle'|'native', word_highlight: boolean } split-only styling
+---@field threads { expanded: 'unresolved'|'all'|'none' } initial inline discussion display
 ---@field default_base string|nil base ref for `:Review branch`; nil auto-detects origin/HEAD
 ---@field panel { position: 'left'|'right', width: integer }
 ---@field keymaps redline.KeymapConfig leader mappings, active only in review tabs
@@ -38,6 +41,7 @@ local M = {}
 ---@type redline.Config
 local defaults = {
     view = 'inline',
+    threads = { expanded = 'unresolved' },
     default_base = nil,
     panel = { position = 'right', width = 38 },
     diff = { style = 'subtle', word_highlight = true },
@@ -67,6 +71,7 @@ local defaults = {
         sync = '<leader>ry',
         resolve = '<leader>rx',
         toggle_threads = '<leader>rt',
+        toggle_all_threads = '<leader>rT',
     },
     export = { destination = 'buffer', preamble = true },
     auto_refresh = false,
@@ -104,7 +109,12 @@ end
 ---@param opts? table
 function M.setup(opts)
     warn_unknown(opts or {}, defaults, '')
-    options = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
+    local merged = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
+    vim.validate('threads', merged.threads, 'table')
+    vim.validate('threads.expanded', merged.threads.expanded, function(mode)
+        return mode == 'unresolved' or mode == 'all' or mode == 'none'
+    end, "'unresolved', 'all', or 'none'")
+    options = merged
     vim.validate('view', options.view, function(v)
         return require('redline.render').renderers[v] ~= nil
     end, "a registered renderer ('inline' or 'split')")
