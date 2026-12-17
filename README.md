@@ -88,7 +88,7 @@ Open **`<leader>rs`** or `:Review submit` to review everything in one window. It
 
 - Use `j`/`k` to scroll or `Tab`/`Shift-Tab` to jump between actions. Press `Enter` on a verdict to select it.
 - Press `i` to write the summary. `Esc` returns to the form. To change a pending comment, press `e` on it and `Ctrl-s` to save just that draft.
-- **Press `Enter` on `[ Publish review · … ]` to publish.** Selecting a verdict or editing text never publishes. Use `q` to close the form without publishing.
+- **Press `Enter` on `[ Publish review · … ]` to publish.** Selecting a verdict or editing text never publishes. Use `q` to close the form without publishing. After GitHub confirms publication, Redline closes the review tab and reports the verdict. Failed or unconfirmed submissions leave the tab open, as do unsaved edits made while sending.
 
 Redline rechecks the pending review before sending. Repeated submit commands reuse the open form, and an identical verdict and summary on the same commit are blocked when there are no new drafts. A new summary, different verdict, or new pending comments can be submitted as a follow-up. If the response is lost, Redline checks that review’s exact GitHub ID instead of sending it again.
 

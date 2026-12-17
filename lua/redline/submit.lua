@@ -1,6 +1,11 @@
 local github = require('redline.github')
 local sync = require('redline.sync')
 local M = {}
+local verdicts = {
+    COMMENT = 'Submitted review comment on',
+    APPROVE = 'Approved',
+    REQUEST_CHANGES = 'Requested changes on',
+}
 
 local function unsaved(s)
     local native = require('redline.native')
@@ -12,6 +17,22 @@ local function unsaved(s)
             end
         end
     end
+end
+
+-- A user may start editing while the publication request is in flight.
+local function has_unsaved_tab(s)
+    local tab = s.layout.tabpage
+    if not tab or not vim.api.nvim_tabpage_is_valid(tab) then
+        return false
+    end
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(tab)) do
+        local buf = vim.api.nvim_win_get_buf(win)
+        local opts = vim.bo[buf]
+        if opts.modified and (opts.buftype == '' or opts.buftype == 'acwrite') then
+            return true
+        end
+    end
+    return false
 end
 
 local function blocked(s, state)
@@ -108,11 +129,17 @@ local function post(s, view, state, event, body)
             end
             return
         end
+        local sessions = require('redline.session')
+        local keep_open = not s.closed and (unsaved(s) or has_unsaved_tab(s))
+        if not keep_open then
+            sessions.stop(s)
+        end
         sync.finish(w, 'Review submitted')
         for session in pairs(w.sessions) do
-            require('redline.session').reload_threads(session)
+            sessions.reload_threads(session)
         end
-        vim.notify(('redline: submitted %s on #%s at %s'):format(event, s.pr.number, s.pr.head_oid:sub(1, 8)))
+        local suffix = keep_open and ' · review left open because of unsaved changes' or ''
+        vim.notify(('redline: %s PR #%s%s'):format(verdicts[event], s.pr.number, suffix))
     end
     local function persist()
         if sync.persist(w) then
