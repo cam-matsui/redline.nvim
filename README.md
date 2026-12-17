@@ -56,7 +56,7 @@ The defaults leave ordinary editing keys such as `cc`, `P`, and `q` alone in sou
 | `<leader>ro` | PR, commit, range, or checkout overview |
 | `<leader>rf` | Focus / hide / reopen changed files |
 | `<leader>rb` | Return to the selected review file after exploring |
-| `]c` / `[c` | Next / previous changed section (counts work, e.g. `3]c`) |
+| `]c` / `[c` | Next / previous changed section in this file; wraps in inline and split views (e.g. `3]c`) |
 | `]f` / `[f` | Next / previous matching file in a review pane |
 | `<leader>rn` / `<leader>rp` | Alternate file navigation |
 | `<leader>rw` | Open the current PR in your browser (`:Review browse`) |

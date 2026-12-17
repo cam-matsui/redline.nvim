@@ -41,6 +41,70 @@ local function targets(f, buf)
     return lines
 end
 
+local function inline_destination(f, buf, line, delta, count)
+    local lines = targets(f, buf)
+    if #lines == 0 then
+        return
+    end
+    local index = delta > 0 and 1 or #lines
+    while lines[index] and (delta > 0 and lines[index] <= line or delta < 0 and lines[index] >= line) do
+        index = index + delta
+    end
+    return lines[(index - 1 + delta * (count - 1)) % #lines + 1]
+end
+
+-- Ask Neovim for native diff starts rather than reconstructing its comparison
+-- from the text: diffopt, line matching and filler-only changes can move them.
+local function split_destination(win, line, delta, count)
+    local last = api.nvim_buf_line_count(api.nvim_win_get_buf(win))
+    if last == 1 then
+        return
+    end
+    local view = vim.fn.winsaveview()
+    local function jump(direction, from)
+        if from then
+            api.nvim_win_set_cursor(win, { from, 0 })
+        end
+        local before = api.nvim_win_get_cursor(win)[1]
+        vim.cmd.normal({
+            args = { direction > 0 and ']c' or '[c' },
+            bang = true,
+            mods = { keepjumps = true, silent = true, emsg_silent = true },
+        })
+        local after = api.nvim_win_get_cursor(win)[1]
+        return after ~= before and after or nil
+    end
+    local edge
+    local function wrap()
+        if not edge then
+            -- Probe from one line inward first: an actual change at the
+            -- first/last line (including EOF filler) must be reachable.
+            if delta > 0 then
+                edge = jump(-1, 2) or jump(1, 1)
+            else
+                edge = jump(1, last - 1) or jump(-1, last)
+            end
+        end
+        if edge then
+            api.nvim_win_set_cursor(win, { edge, 0 })
+        end
+        return edge
+    end
+    local dest, seen, step = line, {}, 0
+    while step < count and dest do
+        seen[dest] = step
+        dest = jump(delta) or wrap()
+        step = step + 1
+        -- Don't traverse the same cycle repeatedly for a large count.
+        local previous = dest and seen[dest]
+        if previous then
+            count = step + (count - step) % (step - previous)
+        end
+    end
+    vim.fn.winrestview(view)
+    return dest
+end
+
 function M.change(delta)
     local s = require('redline.session').current
     local win = api.nvim_get_current_win()
@@ -48,23 +112,20 @@ function M.change(delta)
     if not pane then
         return vim.notify('redline: place the cursor in a reviewed file')
     end
-    if vim.wo[win].diff then
-        vim.cmd.normal({ args = { vim.v.count1 .. (delta > 0 and ']c' or '[c') }, bang = true })
-        return
-    end
-    local f = pane.shown
-    if side ~= 'RIGHT' or f.entry.binary or f.too_large then
-        return vim.notify('redline: no text comparison available')
-    end
-    local lines = targets(f, pane.buf)
     local line = api.nvim_win_get_cursor(win)[1]
-    local index = delta > 0 and 1 or #lines
-    while lines[index] and (delta > 0 and lines[index] <= line or delta < 0 and lines[index] >= line) do
-        index = index + delta
+    local count = vim.v.count1
+    local dest
+    if vim.wo[win].diff then
+        dest = split_destination(win, line, delta, count)
+    else
+        local f = pane.shown
+        if side ~= 'RIGHT' or f.entry.binary or f.too_large then
+            return vim.notify('redline: no text comparison available')
+        end
+        dest = inline_destination(f, pane.buf, line, delta, count)
     end
-    local dest = lines[index + delta * (vim.v.count1 - 1)]
-    if not dest then
-        return vim.notify('redline: no further change in this direction')
+    if not dest or dest == line then
+        return
     end
     vim.cmd("normal! m'")
     api.nvim_win_set_cursor(win, { dest, 0 })
@@ -73,7 +134,7 @@ end
 
 -- Do not claim keys from other mappings. The same native source buffer can
 -- be visible outside a review; the nonrecursive expression returns the
--- original Neovim command there (and for native [c / ]c in split mode).
+-- original Neovim command there.
 local keys = { [']c'] = 'NextChange', ['[c'] = 'PrevChange', [']f'] = 'NextFile', ['[f'] = 'PrevFile' }
 
 local function install(buf, state)
@@ -83,7 +144,7 @@ local function install(buf, state)
                 local callback = function()
                     local s = require('redline.session').current
                     local w = api.nvim_get_current_win()
-                    if not code_window(s, w) or (lhs:sub(2) == 'c' and vim.wo[w].diff) then
+                    if not code_window(s, w) then
                         return lhs
                     end
                     return '<Plug>(Review' .. action .. ')'
