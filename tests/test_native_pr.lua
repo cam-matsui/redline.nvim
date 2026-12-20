@@ -13,8 +13,8 @@ local function wait(predicate, what)
     assert(vim.wait(8000, predicate, 10), 'timed out: ' .. what)
 end
 
-local function setup()
-    local root = vim.uv.fs_realpath(vim.fn.tempname()) or vim.fn.tempname()
+local function setup(root)
+    root = root or vim.fn.tempname()
     vim.fn.mkdir(root, 'p')
     root = vim.uv.fs_realpath(root)
     git(root, 'init', '-b', 'main')
@@ -291,6 +291,149 @@ describe('native PR workflow', function()
         end
         vim.cmd.cd(vim.fn.fnameescape(old_cwd))
         vim.fn.delete(root, 'rf')
+        assert(ok, err)
+    end)
+
+    it('opens project numbers and pasted URLs in separate pinned tabs without changing either checkout', function()
+        local config = require('redline.config')
+        local projects = vim.fn.tempname() .. '/projects with spaces'
+        vim.fn.mkdir(projects, 'p')
+        projects = vim.uv.fs_realpath(projects)
+        local backend, backend_base, backend_head, backend_patch = setup(projects .. '/backend')
+        local data, data_base, data_head, data_patch = setup(projects .. '/data')
+        git(backend, 'remote', 'set-url', 'origin', 'git@github.com:Example-Org/main-service.git')
+        git(data, 'remote', 'set-url', 'origin', 'https://github.com/Example-Org/data.git')
+        local nested = backend .. '/src/lib'
+        vim.fn.mkdir(nested, 'p')
+        local backend_status, data_status = git(backend, 'status', '--porcelain'), git(data, 'status', '--porcelain')
+
+        local before = api.nvim_get_current_tabpage()
+        vim.cmd.tabnew()
+        local origin = api.nvim_get_current_tabpage()
+        local old_view, old_api, old_threads, old_pending, old_select =
+            gh.pr_view, gh.api, github.threads, github.pending, vim.ui.select
+        local function tcd(path)
+            api.nvim_cmd({ cmd = 'tcd', args = { path } }, {})
+        end
+        local function url(repo, n)
+            return ('https://github.com/Example-Org/%s/pull/%d'):format(repo, n)
+        end
+        local backend_url, data_url = url('main-service', 42), url('data', 117)
+        local cases = {
+            { command = 'pr data 23', selector = '23', cwd = nested, n = 23 },
+            { command = 'pr backend 42', selector = '42', cwd = data, n = 42, backend = true },
+            {
+                command = backend_url .. '/files?x=1#discussion_r42',
+                selector = backend_url,
+                cwd = projects,
+                n = 42,
+                backend = true,
+            },
+            { command = data_url, selector = data_url, cwd = nested, n = 117 },
+            { command = 'pr ' .. data_url, selector = data_url, cwd = nested, n = 117 },
+            { command = 'pr 23', selector = '23', cwd = data, n = 23 },
+        }
+        github.threads = function(_, cb)
+            cb({})
+        end
+        github.pending = function(pr, cb)
+            cb({
+                viewer = { id = 'fixture', login = 'fixture' },
+                head_oid = pr.head_oid,
+                base_oid = pr.base_oid,
+                state = 'OPEN',
+                comments = {},
+            })
+        end
+        local worktrees = {}
+        local ok, err = xpcall(function()
+            config.setup({ projects_root = projects, repo_aliases = { ['Example-Org/main-service'] = 'backend' } })
+            vim.cmd('runtime plugin/redline.lua')
+            for i, case in ipairs(cases) do
+                tcd(case.cwd)
+                local root, base, head, patch = data, data_base, data_head, data_patch
+                if case.backend then
+                    root, base, head, patch = backend, backend_base, backend_head, backend_patch
+                end
+                local id = 'cross-project-' .. i
+                local requests = {}
+                gh.pr_view = function(selector, cwd, cb)
+                    requests[#requests + 1] = { selector, cwd }
+                    cb({
+                        url = url(case.backend and 'main-service' or 'data', case.n),
+                        id = id,
+                        number = case.n,
+                        title = 'Cross-project',
+                        baseRefName = 'main',
+                        baseRefOid = base,
+                        headRefOid = head,
+                    })
+                end
+                gh.api = function(endpoint, _, cb)
+                    assert(endpoint:find('/files$', 1), endpoint)
+                    cb({ { filename = 'a.py', patch = patch, status = 'modified', additions = 1, deletions = 1 } })
+                end
+                vim.cmd('Review ' .. case.command)
+                if i == 1 then
+                    -- Change Neovim's effective CWD before asynchronous Git finishes.
+                    api.nvim_set_current_tabpage(before)
+                end
+                local s
+                wait(function()
+                    s = sessions.current
+                    return s and s.pr and s.pr.node_id == id and s.shown
+                end, case.command)
+                worktrees[s.root] = root
+                eq({ { case.selector, root } }, requests)
+                eq(case.n, s.pr.number)
+                assert(s.layout.tabpage ~= origin and s.layout.tabpage ~= before)
+                assert(s.root ~= root)
+                eq(s.root, vim.fn.getcwd())
+                eq(head, git(s.root, 'rev-parse', 'HEAD'))
+                eq(git(root, 'rev-parse', '--absolute-git-dir'), git(s.root, 'rev-parse', '--git-common-dir'))
+                sessions.stop(s)
+                api.nvim_set_current_tabpage(origin)
+                eq(case.cwd, vim.fn.getcwd())
+            end
+            eq(3, vim.tbl_count(worktrees), 'reopening the same PR reuses its worktree')
+            eq(backend_base, git(backend, 'rev-parse', 'HEAD'))
+            eq(data_base, git(data, 'rev-parse', 'HEAD'))
+            eq(backend_status, git(backend, 'status', '--porcelain'))
+            eq(data_status, git(data, 'status', '--porcelain'))
+
+            local prompted
+            local missing = url('not-checked-out', 1)
+            gh.pr_view = function(_, _, cb)
+                cb({ url = missing, number = 1, title = 'Missing', baseRefName = 'main' })
+            end
+            vim.ui.select = function(choices, _, cb)
+                prompted = choices
+                cb('Cancel')
+            end
+            local tabs = api.nvim_list_tabpages()
+            vim.cmd('Review ' .. missing)
+            wait(function()
+                return prompted ~= nil
+            end, 'managed clone prompt')
+            eq({ 'Create managed clone', 'Cancel' }, prompted)
+            eq(tabs, api.nvim_list_tabpages())
+            eq(data, vim.fn.getcwd())
+        end, debug.traceback)
+        gh.pr_view, gh.api, github.threads, github.pending, vim.ui.select =
+            old_view, old_api, old_threads, old_pending, old_select
+        for _, s in ipairs(vim.tbl_values(sessions.tabs)) do
+            if s.pr and (s.pr.node_id or ''):match('^cross%-project%-') then
+                sessions.stop(s)
+            end
+        end
+        api.nvim_set_current_tabpage(origin)
+        vim.cmd.tabclose()
+        api.nvim_set_current_tabpage(before)
+        config.setup({})
+        for worktree, root in pairs(worktrees) do
+            git(root, 'worktree', 'remove', '--force', worktree)
+        end
+        vim.fn.delete(vim.fs.dirname(projects), 'rf')
         assert(ok, err)
     end)
 end)

@@ -67,12 +67,13 @@ function M.run(args, opts, cb)
     end)
 end
 
----Repo root for the cwd. `silent` suppresses the "not a repository" error
+---Repo root for cwd. `silent` suppresses the "not a repository" error
 ---for callers that treat that as a normal case.
 ---@param cb fun(root: string|nil)
 ---@param silent? boolean
-function M.root(cb, silent)
-    M.run({ 'rev-parse', '--show-toplevel' }, { silent = silent }, function(lines)
+---@param cwd? string
+function M.root(cb, silent, cwd)
+    M.run({ 'rev-parse', '--show-toplevel' }, { silent = silent, cwd = cwd }, function(lines)
         cb(lines and lines[1] or nil)
     end)
 end

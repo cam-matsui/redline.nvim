@@ -44,10 +44,28 @@ return {
 | `:Review commit abc123` | First parent → commit (or empty tree for a root commit) |
 | `:Review range A..B` | A → B, where A is an ancestor of B |
 | `:Review commit` / `:Review range` | Pick a commit or inclusive endpoints |
-| `:Review pr 42` / `:Review pr <url>` | Open the PR in a dedicated worktree |
+| `:Review pr 42` / `:Review <url>` | Open the PR in a dedicated worktree (`:Review pr <url>` also works) |
+| `:Review pr data 23` | Review PR #23 using the `data` checkout under `projects_root` |
 | `:Review pr` / `:Review requests` | Pick a PR in this repository / your requested reviews |
 
 Redline reuses your buffers in a working-tree review. Historical reviews reuse a clean checkout at the requested tip or create a persistent detached worktree. PRs always use an isolated worktree at the exact PR head. The review tab has its own working directory for search and navigation. If opening a PR without a matching clone, Redline asks before creating a managed clone.
+
+### Review PRs across local projects
+
+```lua
+require('redline').setup({
+  projects_root = '~/dev',
+  repo_aliases = { ['example-org/main-service'] = 'backend' },
+})
+```
+
+From `~/dev` or any subdirectory:
+
+- `:Review pr data 23` uses the checkout at `~/dev/data`.
+- `:Review https://github.com/example-org/main-service/pull/42` uses `~/dev/backend`.
+- `:Review https://github.com/example-org/data/pull/117` uses `~/dev/data` without an alias.
+
+For URLs, Redline checks the case-insensitive `owner/repo` alias first, then the directory matching the GitHub repository name, then your current checkout. It uses a local checkout only if a fetch remote matches the URL, and falls back to the managed-clone flow if none match. It never scans sibling projects. Each review opens in a new tab whose working directory is the isolated PR worktree, not the original checkout.
 
 A worktree won't contain ignored dependencies from your main checkout. Use your normal toolchain to set up environments only for projects you trust; Redline doesn't install or copy dependencies or run project setup scripts. It doesn't switch, stage, reset, stash, or push your work.
 

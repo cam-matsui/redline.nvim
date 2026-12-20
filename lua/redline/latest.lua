@@ -183,6 +183,7 @@ function M.open(s)
             return
         end
         require('redline.source.pr').start(s.pr.url, {
+            cwd = s.root,
             on_loaded = function(next_session)
                 require('redline.sync').refresh(next_session, function(now)
                     inspect(s, next_session, now)
