@@ -52,6 +52,33 @@ describe('config.setup', function()
         config.setup({})
     end)
 
+    it('normalizes the projects root and case-folds aliases without warning', function()
+        local aliases = { ['Example-Org/main-service'] = 'backend' }
+        local msgs = capture_notify(function()
+            config.setup({ projects_root = '~/dev/', repo_aliases = aliases })
+        end)
+        local opts = config.get()
+        config.setup({})
+        eq({}, msgs)
+        eq(vim.fs.joinpath(vim.uv.os_homedir(), 'dev'), opts.projects_root)
+        eq({ ['example-org/main-service'] = 'backend' }, opts.repo_aliases)
+        eq({ ['Example-Org/main-service'] = 'backend' }, aliases)
+        eq(nil, config.get().projects_root)
+    end)
+
+    it('rejects invalid project roots and alias entries', function()
+        for _, opts in ipairs({
+            { projects_root = true },
+            { projects_root = '' },
+            { repo_aliases = 'backend' },
+            { repo_aliases = { ['main-service'] = 'backend' } },
+            { repo_aliases = { ['owner/repo'] = '../backend' } },
+            { repo_aliases = { ['owner/repo'] = '/backend' } },
+        }) do
+            assert(not pcall(config.setup, opts), vim.inspect(opts))
+        end
+    end)
+
     it('rejects a wrong-typed value', function()
         local threw = not pcall(function()
             config.setup({ auto_refresh = 'yes' }) -- should be boolean

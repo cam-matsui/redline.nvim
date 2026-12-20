@@ -1,26 +1,31 @@
 local git = require('redline.git')
 local gh = require('redline.gh')
+local projects = require('redline.projects')
 local M = {}
+
+local function number(digits)
+    local n = tonumber(digits)
+    return n and n > 0 and n < 2 ^ 53 and n or nil
+end
 
 function M.parse(arg)
     if arg == nil then
         return
     end
     arg = tostring(arg)
-    local host, owner, repo, n = arg:match('^https?://([^/%s]+)/([^/%s]+)/([^/%s]+)/pull/(%d+)')
+    local host, owner, repo, digits, suffix = arg:match('^https?://([^/%s]+)/([^/%s]+)/([^/%s]+)/pull/(%d+)(.*)$')
     if not host then
-        owner, repo, n = arg:match('^github%.com/([^/%s]+)/([^/%s]+)/pull/(%d+)')
-        if owner then
-            host = 'github.com'
-        end
+        owner, repo, digits, suffix = arg:match('^github%.com/([^/%s]+)/([^/%s]+)/pull/(%d+)(.*)$')
+        host = 'github.com'
     end
     if owner then
-        return tonumber(n), owner, repo, host
+        local n = number(digits)
+        if n and (suffix == '' or suffix:match('^[/#?]')) then
+            return n, owner, repo, host
+        end
+        return
     end
-    n = arg:match('^#?(%d+)$')
-    if n then
-        return tonumber(n)
-    end
+    return number(arg:match('^#?(%d+)$'))
 end
 
 local function message(err)
@@ -56,63 +61,37 @@ local function ensure(root, remote, oid, fallback, cb)
     end)
 end
 
-local function repo_for(pr, cb)
-    git.root(function(root)
-        local function offer()
-            local clone = vim.fs.joinpath(
-                vim.fn.stdpath('data'),
-                'redline',
-                'clones',
-                vim.fn.sha256(pr.host .. '/' .. pr.owner .. '/' .. pr.repo)
-            )
-            local url = ('https://%s/%s/%s.git'):format(pr.host, pr.owner, pr.repo)
-            if vim.uv.fs_stat(clone .. '/HEAD') then
-                cb(clone, 'origin')
+local function managed_clone(pr, cb)
+    local clone = vim.fs.joinpath(
+        vim.fn.stdpath('data'),
+        'redline',
+        'clones',
+        vim.fn.sha256(pr.host .. '/' .. pr.owner .. '/' .. pr.repo)
+    )
+    local url = ('https://%s/%s/%s.git'):format(pr.host, pr.owner, pr.repo)
+    if vim.uv.fs_stat(clone .. '/HEAD') then
+        cb(clone, 'origin')
+        return
+    end
+    vim.ui.select(
+        { 'Create managed clone', 'Cancel' },
+        { prompt = 'Review ' .. pr.owner .. '/' .. pr.repo .. ' outside a local clone?' },
+        function(choice)
+            if choice ~= 'Create managed clone' then
                 return
             end
-            vim.ui.select(
-                { 'Create managed clone', 'Cancel' },
-                { prompt = 'Review ' .. pr.owner .. '/' .. pr.repo .. ' outside a local clone?' },
-                function(choice)
-                    if choice ~= 'Create managed clone' then
-                        return
-                    end
-                    vim.fn.mkdir(vim.fs.dirname(clone), 'p', 448)
-                    local done = require('redline.activity').begin('open', 'Cloning PR repository')
-                    git.raw({ 'clone', '--bare', '--', url, clone }, {}, function(out)
-                        done()
-                        if out.code == 0 then
-                            cb(clone, 'origin')
-                        else
-                            message(vim.trim(out.stderr or 'Clone failed'))
-                        end
-                    end)
+            vim.fn.mkdir(vim.fs.dirname(clone), 'p', 448)
+            local done = require('redline.activity').begin('open', 'Cloning PR repository')
+            git.raw({ 'clone', '--bare', '--', url, clone }, {}, function(out)
+                done()
+                if out.code == 0 then
+                    cb(clone, 'origin')
+                else
+                    message(vim.trim(out.stderr or 'Clone failed'))
                 end
-            )
+            end)
         end
-        if not root then
-            offer()
-            return
-        end
-        git.run({ 'remote', '-v' }, { cwd = root, silent = true }, function(lines)
-            local expected = (pr.host .. '/' .. pr.owner .. '/' .. pr.repo):lower()
-            for _, line in ipairs(lines or {}) do
-                local name, url = line:match('^(%S+)%s+(%S+)%s+%(fetch%)$')
-                if url then
-                    local slug = url:gsub('^%a[%w+.-]*://', '')
-                        :gsub('^[^/@]+@', '')
-                        :gsub(':', '/', 1)
-                        :gsub('%.git/?$', '')
-                        :gsub('/$', '')
-                    if slug:lower() == expected then
-                        cb(root, name)
-                        return
-                    end
-                end
-            end
-            offer()
-        end)
-    end, true)
+    )
 end
 
 local status = { added = 'A', removed = 'D', modified = 'M', changed = 'M', renamed = 'R', copied = 'C' }
@@ -236,12 +215,12 @@ local function source(pr, workspace)
     return src
 end
 
-local function start_meta(meta, pr, opts)
+local function start_meta(meta, pr, root, remote, opts)
     pr.number, pr.title, pr.node_id = meta.number, meta.title, meta.id
     pr.head_oid, pr.base_oid = meta.headRefOid, meta.baseRefOid
     pr.base_ref, pr.author = meta.baseRefName, meta.author and meta.author.login
     pr.url, pr.patches = meta.url, {}
-    repo_for(pr, function(root, remote)
+    local function prepare(root, remote)
         ensure(root, remote, pr.head_oid, ('refs/pull/%d/head'):format(pr.number), function(ok)
             if not ok then
                 message('Cannot fetch the pinned PR head')
@@ -274,7 +253,12 @@ local function start_meta(meta, pr, opts)
                 end)
             end)
         end)
-    end)
+    end
+    if root then
+        prepare(root, remote)
+    else
+        managed_clone(pr, prepare)
+    end
 end
 
 function M.start(arg, opts)
@@ -282,13 +266,19 @@ function M.start(arg, opts)
         message('PR review needs the gh CLI')
         return
     end
+    opts = opts or {}
     local n, owner, repo, host = M.parse(arg)
+    if opts.project and (not n or owner) then
+        message('Expected :Review pr <repository> <number>')
+        return
+    end
     if arg ~= nil and not n then
         message('Invalid PR reference: ' .. tostring(arg))
         return
     end
-    local function query(selector, root)
-        gh.pr_view(selector, root, function(meta)
+    local cwd = opts.cwd or vim.fn.getcwd()
+    local function query(selector, root, requested, remote)
+        gh.pr_view(selector, root or cwd, function(meta)
             if not meta then
                 return
             end
@@ -297,11 +287,38 @@ function M.start(arg, opts)
                 message('Could not resolve the PR repository')
                 return
             end
-            start_meta(meta, { owner = actual_owner, repo = actual_repo, host = actual_host }, opts)
+            local pr = { owner = actual_owner, repo = actual_repo, host = actual_host }
+            local function open(checkout, fetch_remote)
+                start_meta(meta, pr, checkout, fetch_remote, opts)
+            end
+            if requested then
+                if projects.slug(requested) == projects.slug(pr) then
+                    open(root, remote)
+                else
+                    -- An old URL can redirect to a renamed or transferred repository.
+                    projects.for_url(cwd, pr, open)
+                end
+            else
+                projects.remote(root, pr, function(matching)
+                    open(matching and root or nil, matching)
+                end)
+            end
         end)
     end
     if owner then
-        query(('https://%s/%s/%s/pull/%d'):format(host, owner, repo, n))
+        local pr = { owner = owner, repo = repo, host = host }
+        local selector = ('https://%s/%s/%s/pull/%d'):format(host, owner, repo, n)
+        projects.for_url(cwd, pr, function(root, remote)
+            query(selector, root, pr, remote)
+        end)
+    elseif opts.project then
+        projects.named(cwd, opts.project, function(root, err)
+            if root then
+                query(tostring(n), root)
+            else
+                message(err)
+            end
+        end)
     else
         git.root(function(root)
             if not root then
@@ -327,7 +344,7 @@ function M.start(arg, opts)
                     end
                 end)
             end)
-        end)
+        end, false, cwd)
     end
 end
 

@@ -15,6 +15,8 @@ COMMANDS                                                    *redline-commands*
 :Review commit [ref]         First parent vs commit (empty tree for root)
 :Review range [A..B]         A vs B, with A an ancestor of B
 :Review pr [number|url]      GitHub PR (or pick from open PRs)
+:Review <url>                Open a GitHub PR URL directly
+:Review pr <repo> <number>   Review a PR using a checkout under projects_root
 :Review requests             Pick a PR requesting your review
 :Review files                Focus, hide, or restore the files panel
 :Review split                Toggle side-by-side for the focused file
@@ -221,6 +223,8 @@ CONFIGURATION                                            *redline-config*
     },
     auto_refresh = false,
     gh = { cmd = 'gh' },
+    projects_root = '~/dev', -- optional; unset by default
+    repo_aliases = { ['example-org/main-service'] = 'backend' },
     export = { destination = 'buffer', preamble = true },
   })
 <
@@ -230,5 +234,15 @@ Use `view = 'split'` to start in side-by-side mode. Set `diff.style` to
 set `auto_refresh = true` and `export.destination = '.redline/review.md'`, then
 ignore that path in Git. Exported comments keep GitHub-style line ranges and
 suggestion fences.
+
+Set `projects_root` to a parent directory containing local Git checkouts; `~`
+is expanded. From that directory or any descendant, :Review pr data 23
+looks up PR #23 in the local checkout named data. For a pasted PR URL,
+Redline checks the configured owner/repo alias first (case-insensitive),
+then the directory named by the repository, then the current checkout.
+A matching Git fetch remote is required; if none matches, Redline offers
+to create a managed clone unless one exists. Alias values are single
+directory names inside projects_root. No sibling directory scan is needed.
+The new review tab uses the isolated PR worktree as its working directory.
 
  vim:tw=78:ts=8:ft=help:norl:

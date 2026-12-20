@@ -31,6 +31,8 @@ local M = {}
 ---@field diff { style: 'subtle'|'native', word_highlight: boolean } split-only styling
 ---@field threads { expanded: 'unresolved'|'all'|'none' } initial inline discussion display
 ---@field default_base string|nil base ref for `:Review branch`; nil auto-detects origin/HEAD
+---@field projects_root string|nil parent directory of local checkouts for PR reviews
+---@field repo_aliases table<string, string> GitHub owner/repo to local project directory
 ---@field panel { position: 'left'|'right', width: integer }
 ---@field keymaps redline.KeymapConfig leader mappings, active only in review tabs
 ---@field export { destination: 'buffer'|'register'|string, preamble: boolean } where `:Review export` writes (a relative file path resolves against the repo root); `preamble` prepends agent-facing instructions
@@ -43,6 +45,8 @@ local defaults = {
     view = 'inline',
     threads = { expanded = 'unresolved' },
     default_base = nil,
+    projects_root = nil,
+    repo_aliases = {},
     panel = { position = 'right', width = 38 },
     diff = { style = 'subtle', word_highlight = true },
     keymaps = {
@@ -82,10 +86,7 @@ local defaults = {
 ---@type redline.Config
 local options = vim.deepcopy(defaults)
 
----Warn about keys the user set that redline doesn't recognize, at every level
----that has a fixed schema — so a typo like `keymap`/`export.destinaton` is
----surfaced instead of silently ignored. Tables without a fixed schema (none
----here) would be skipped by passing a nil reference.
+---Warn about unknown keys in tables with a fixed schema.
 ---@param user table
 ---@param reference table the corresponding defaults subtree
 ---@param prefix string dotted path for messages
@@ -94,15 +95,38 @@ local function warn_unknown(user, reference, prefix)
         return
     end
     for key, value in pairs(user) do
-        if reference[key] == nil and prefix .. key ~= 'default_base' then
+        local optional = prefix == '' and (key == 'default_base' or key == 'projects_root')
+        local dynamic = prefix == '' and key == 'repo_aliases'
+        if reference[key] == nil and not optional then
             vim.notify(
                 ('redline: unknown config option %q — ignored (typo?)'):format(prefix .. key),
                 vim.log.levels.WARN
             )
-        elseif type(value) == 'table' and type(reference[key]) == 'table' then
+        elseif not dynamic and type(value) == 'table' and type(reference[key]) == 'table' then
             warn_unknown(value, reference[key], prefix .. key .. '.')
         end
     end
+end
+
+local function validate_projects(opts)
+    vim.validate('projects_root', opts.projects_root, function(path)
+        return path == nil or (type(path) == 'string' and path ~= '' and not path:find('\0', 1, true))
+    end, 'a non-empty path or nil')
+    if opts.projects_root then
+        opts.projects_root = vim.fs.normalize(vim.fs.abspath(opts.projects_root), { expand_env = false })
+    end
+    vim.validate('repo_aliases', opts.repo_aliases, 'table')
+    local aliases = {}
+    for slug, name in pairs(opts.repo_aliases) do
+        vim.validate('repo_aliases key', slug, function(key)
+            return type(key) == 'string' and key:match('^[%w_.-]+/[%w_.-]+$') ~= nil
+        end, 'an owner/repository')
+        vim.validate('repo_aliases.' .. slug, name, require('redline.projects').valid_name, 'a single directory name')
+        local key = slug:lower()
+        assert(not aliases[key] or aliases[key] == name, 'redline: conflicting repo aliases for ' .. key)
+        aliases[key] = name
+    end
+    opts.repo_aliases = aliases
 end
 
 ---Merge user options over defaults. Safe to call more than once.
@@ -110,6 +134,7 @@ end
 function M.setup(opts)
     warn_unknown(opts or {}, defaults, '')
     local merged = vim.tbl_deep_extend('force', vim.deepcopy(defaults), opts or {})
+    validate_projects(merged)
     vim.validate('threads', merged.threads, 'table')
     vim.validate('threads.expanded', merged.threads.expanded, function(mode)
         return mode == 'unresolved' or mode == 'all' or mode == 'none'

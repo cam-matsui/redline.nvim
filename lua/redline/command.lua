@@ -130,7 +130,20 @@ local subcommands = {
         start_history('range', cmd.fargs[2])
     end,
     pr = function(cmd)
-        require('redline.source.pr').start(cmd.fargs[2])
+        local _, arg, number = unpack(cmd.fargs)
+        if #cmd.fargs > 3 then
+            vim.notify(
+                'redline: expected :Review pr [number|url] or :Review pr <repository> <number>',
+                vim.log.levels.ERROR
+            )
+            return
+        end
+        local pr = require('redline.source.pr')
+        if number then
+            pr.start(number, { project = arg })
+        else
+            pr.start(arg)
+        end
     end,
     requests = function()
         require('redline.source.pr').requests()
@@ -262,6 +275,12 @@ function M.dispatch(cmd)
     end
     if subcommands[sub] then
         subcommands[sub](cmd)
+    elseif sub:match('^https?://') or vim.startswith(sub, 'github.com/') then
+        if #cmd.fargs ~= 1 then
+            vim.notify('redline: expected :Review <PR URL>', vim.log.levels.ERROR)
+            return
+        end
+        require('redline.source.pr').start(sub)
     else
         vim.notify('redline: unknown subcommand ' .. sub)
     end
